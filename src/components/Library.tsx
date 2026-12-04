@@ -27,14 +27,15 @@
 //   FolderRow     폴더 나무 한 줄 (하위는 스스로 그린다) · FIcon 폴더 아이콘
 //   DeckCard      카드 한 장 · DeckThumb 첫 쪽 미리보기
 //   TrashCard     휴지통 카드 한 장 (누르면 고르기 · 복원 단추)
-import { ask } from "@tauri-apps/plugin-dialog";
+import { askIn } from "./AskBox";
 import { Fragment, memo, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api, deckUrl, type LibItem, type TrashItem, type TrashKeep } from "../lib/api";
 import {
 	type Catalog, childrenOf, type Folder, flatTree, folderOf, forgetDirs, isStarred, keyOf, knownDirs, moveFolder, newFolder,
-	noteHosted, pathOf, place, removeFolder, renameFolder, setFolderIcon, type Sort, star, within,
+	pathOf, place, removeFolder, renameFolder, setFolderIcon, type Sort, star, within,
 } from "../lib/catalog";
 import { readDeck, writeDeck } from "../lib/deck";
+import { setDeckCount } from "../lib/deckCount";
 import { maybeSeed } from "../lib/samples";
 import { exportDecks, type Fmt, FMTS } from "../lib/exportMany";
 import { homeFolder, openAny, useOpening } from "../lib/flows";
@@ -43,14 +44,14 @@ import { type Key, useT } from "../lib/i18n";
 import { useSettings } from "../lib/settings";
 import { useDeck } from "../lib/store";
 import { bakeHost, bakeWidth, keepLive, liveAsk, putCardShot, takeSlot, useCardShots } from "../lib/thumbs";
-import { call, remote } from "../lib/transport";
+import { remote } from "../lib/transport";
 import { openWindow } from "../lib/windows";
 import { NameFaces, useLiveShare } from "./Collab";
 import { below, type MenuItem, openMenu } from "./ContextMenu";
 import IconPicker from "./IconPicker";
 import SharedDecks from "./SharedDecks";
 
-export type View = { k: "all" } | { k: "starred" } | { k: "shared" } | { k: "unfiled" } | { k: "trash" } | { k: "folder"; id: string };
+export type View = { k: "all" } | { k: "starred" } | { k: "shared" } | { k: "trash" } | { k: "folder"; id: string };
 const VIEW_KEY = "decko.home.view";
 const OPEN_KEY = "decko.home.open";
 const readJson = <T,>(k: string, d: T): T => { try { return JSON.parse(localStorage.getItem(k) || "") ?? d; } catch { return d; } };
@@ -91,6 +92,7 @@ export function useLibItems() {
 				lastLib = { items: [...list, ...extra], inLib: new Set(list.map((l) => keyOf(l.dir))) };
 				setInLib(lastLib.inLib);
 				setItems(lastLib.items);
+				setDeckCount(lastLib.items.length);
 			};
 			let lib = await api.library(library).catch(() => []);
 			// 있는 목록을 먼저 보여 준다. 샘플을 까는 동안 처음 화면이 빈 채로 기다리지 않게
@@ -103,20 +105,6 @@ export function useLibItems() {
 		return () => { on = false; };
 	}, [library, recent, tick]);
 	const reload = useCallback(() => setTick((n) => n + 1), []);
-	// 공유 흔적 채우기 (2026.12.03): 덱마다 둔 초대 장부에서 함께 쓴 사람을 읽어 공유 기록(catalog hosted)에 더한다.
-	// 이 기능 전에 공유한 덱도 표시되게. 새로 알게 된 것이 없으면 설정을 쓰지 않는다
-	useEffect(() => {
-		if (!items?.length || remote) return;
-		let on = true;
-		call<({ people: string[]; at: number } | null)[]>("collab_books", { dirs: items.map((it) => it.dir) }).then((rs) => {
-			if (!on) return;
-			const mine = useSettings.getState().s.me.trim();
-			const fill = (c: Catalog) => rs.reduce((x, r, i) => (r && items[i] ? noteHosted(x, items[i].dir, r.people.filter((p) => p !== mine), { at: r.at || undefined }) : x), c);
-			const c = useSettings.getState().s.catalog;
-			if (fill(c) !== c) useSettings.getState().set((s) => ({ ...s, catalog: fill(s.catalog) }));
-		}, () => {});
-		return () => { on = false; };
-	}, [items]);
 	return { items, inLib, reload };
 }
 
@@ -189,7 +177,8 @@ export default function Library({ items, inLib, reload, top, side }: { items: Li
 	const lang = useSettings((x) => x.s.lang);
 	const library = useSettings((x) => x.s.library);
 	const busy = useDeck((x) => x.busy);
-	const [view, setViewRaw] = useState<View>(() => readJson<View>(VIEW_KEY, { k: "all" }));
+	// 2026.12.04 : 「미분류」 보기를 걷었다 — 지난번에 그 보기로 닫았으면 모든 덱으로 연다
+	const [view, setViewRaw] = useState<View>(() => { const x = readJson<View>(VIEW_KEY, { k: "all" }); return (x.k as string) === "unfiled" ? { k: "all" } : x; });
 	const [open, setOpen] = useState<Set<string>>(() => new Set(readJson<string[]>(OPEN_KEY, [])));
 	const [q, setQ] = useState("");
 	const [sel, setSel] = useState<Set<string>>(new Set());
@@ -205,7 +194,6 @@ export default function Library({ items, inLib, reload, top, side }: { items: Li
 	const live = useLiveShare();
 	const isLive = (dir: string) => !!live && keyOf(live.dir) === keyOf(dir);
 	// 「공유 덱 › 내가 공유함」은 지금 공유 중인 덱만 (2026.12.03 · 사용자: 공유를 닫은 덱이 공유 덱에 남아 있었다).
-	//   공유한 기록(hosted)은 지우지 않는다 — 카드 메뉴 「공유 표시 지우기」가 그대로 쓴다
 	const hostedN = items ? items.filter((it) => isLive(it.dir)).length : live ? 1 : 0;
 	// 지운 폴더 · 공유가 없어진 공유 보기는 모든 덱으로
 	const v: View = view.k === "folder" && !c.folders.some((f) => f.id === view.id) ? { k: "all" } : view.k === "shared" && !shared && !hostedN ? { k: "all" } : view;
@@ -252,7 +240,6 @@ export default function Library({ items, inLib, reload, top, side }: { items: Li
 		const f = where.get(keyOf(it.dir)) ?? null;
 		if (v.k === "trash") return false;
 		if (v.k === "starred") return isStarred(c, it.dir);
-		if (v.k === "unfiled") return !f;
 		if (v.k === "folder") return f === v.id;
 		if (v.k === "shared") return isLive(it.dir);
 		return true;
@@ -302,8 +289,8 @@ export default function Library({ items, inLib, reload, top, side }: { items: Li
 		if (!f) return;
 		const n = counts.get(id) || 0;
 		const kids = childrenOf(c, id).length;
-		const up = f.parent ? folderName(f.parent) : t("libUnfiled");
-		if ((n || kids) && !(await ask(t("folderDeleteAsk").replace("{name}", f.name).replace("{n}", String(n)).replace("{up}", up), { title: t("folderDelete"), kind: "warning", okLabel: t("folderDelete"), cancelLabel: t("cancel") }))) return;
+		const ask = f.parent ? t("folderDeleteAsk").replace("{up}", folderName(f.parent)) : t("folderDeleteAskTop");
+		if ((n || kids) && (await askIn(t("folderDelete"), ask.replace("{name}", f.name).replace("{n}", String(n)), [{ id: "ok", label: t("folderDelete"), primary: true }], t("cancel"))) !== "ok") return;
 		setCatalog((x) => removeFolder(x, id));
 	};
 
@@ -374,7 +361,8 @@ export default function Library({ items, inLib, reload, top, side }: { items: Li
 		const msg = all ? t("trashEmptyAsk").replace("{n}", String(list.length))
 			: list.length === 1 ? t("trashPurgeAsk").replace("{name}", titleOf(list[0])) : t("trashPurgeManyAsk").replace("{n}", String(list.length));
 		const label = all ? t("trashEmptyAll") : t("trashPurge");
-		if (!(await ask(msg, { title: label, kind: "warning", okLabel: label, cancelLabel: t("cancel") }))) return;
+		// 2026.12.04 : Windows 메시지 창 대신 앱 안 상자(AskBox)로 묻는다 (사용자). 되살릴 수 없어 단추를 붉게
+		if ((await askIn(label, msg, [{ id: "ok", label, danger: true }], t("cancel"))) !== "ok") return;
 		let n = 0;
 		const fail: string[] = [];
 		for (const it of list) {
@@ -453,7 +441,6 @@ export default function Library({ items, inLib, reload, top, side }: { items: Li
 			{ label: t("export"), sub: exportItems([it]) },
 			{ label: t("deckReveal"), run: () => api.reveal(it.dir) },
 			"-",
-			// 공유한 기록만 지운다: 지금 공유 중이면 끄는 곳은 덱 안 「공유」다
 			...(inLib.has(keyOf(it.dir)) ? [] : [{ label: t("deckForget"), run: () => forget([it.dir]) }]),
 			{ label: t("deckTrash"), danger: true, run: () => void trash([it]) },
 		]);
@@ -503,7 +490,7 @@ export default function Library({ items, inLib, reload, top, side }: { items: Li
 		if (p.k === "folder") return to === "top" ? !!c.folders.find((f) => f.id === p.id)?.parent : to.startsWith("f:") && !within(c, to.slice(2), p.id) && c.folders.find((f) => f.id === p.id)?.parent !== to.slice(2);
 		if (to === "starred") return p.dirs.some((d) => !isStarred(c, d));
 		if (to === "trash") return true;
-		const f = to === "unfiled" || to === "top" ? null : to.slice(2);
+		const f = to === "top" ? null : to.slice(2);
 		return p.dirs.some((d) => folderOf(c, d) !== f);
 	};
 	const drop = (p: Payload, to: string) => {
@@ -516,7 +503,7 @@ export default function Library({ items, inLib, reload, top, side }: { items: Li
 		}
 		if (to === "starred") return starDecks(p.dirs, true);
 		if (to === "trash") { const ks = new Set(p.dirs.map(keyOf)); return void trash((items ?? []).filter((it) => ks.has(keyOf(it.dir)))); }
-		moveDecks(p.dirs, to === "unfiled" || to === "top" ? null : to.slice(2));
+		moveDecks(p.dirs, to === "top" ? null : to.slice(2));
 	};
 	const { drag, begin, moved, ghost } = useDragMove(accept, drop, (id) => toggleOpen(id, true));
 	const lifting = drag?.p.k === "decks" ? new Set(drag.p.dirs.map(keyOf)) : null;
@@ -530,6 +517,8 @@ export default function Library({ items, inLib, reload, top, side }: { items: Li
 	useEffect(() => {
 		const k = (e: KeyboardEvent) => {
 			const typing = (e.target as Element).closest?.("input, textarea, [contenteditable]");
+			// 처음 설정 · 설정 같은 대화 상자가 떠 있으면 그 뒤의 목록을 건드리지 않는다. Ctrl+A · Delete 로 가려진 덱을 모두 휴지통에 넣을 수 있었다 (2026.12.04)
+			if (document.querySelector('[aria-modal="true"]')) return;
 			if (e.ctrlKey && e.key.toLowerCase() === "f") { e.preventDefault(); search.current?.focus(); return; }
 			if (typing || drag) return;
 			if (e.key === "Escape" && sel.size) { e.preventDefault(); setSel(new Set()); }
@@ -551,9 +540,9 @@ export default function Library({ items, inLib, reload, top, side }: { items: Li
 		);
 	};
 	const crumbs = v.k === "folder" ? pathOf(c, v.id) : [];
-	const title = v.k === "all" ? t("libAll") : v.k === "starred" ? t("libStarred") : v.k === "unfiled" ? t("libUnfiled") : v.k === "shared" ? t("sharedDecks") : v.k === "trash" ? t("libTrash") : "";
+	const title = v.k === "all" ? t("libAll") : v.k === "starred" ? t("libStarred") : v.k === "shared" ? t("sharedDecks") : v.k === "trash" ? t("libTrash") : "";
 	const empty = needle ? t("searchEmpty").replace("{q}", q.trim())
-		: v.k === "starred" ? t("starredEmpty") : v.k === "unfiled" ? t("unfiledEmpty") : v.k === "trash" ? t("trashEmpty") : v.k === "folder" ? (subfolders.length ? "" : t("folderEmpty")) : v.k === "shared" ? "" : t("decksEmpty");
+		: v.k === "starred" ? t("starredEmpty") : v.k === "trash" ? t("trashEmpty") : v.k === "folder" ? (subfolders.length ? "" : t("folderEmpty")) : v.k === "shared" ? "" : t("decksEmpty");
 	// 휴지통 카드의 미리보기 · 원래 자리: 목록을 다시 읽을 때만 새로 만든다 (DeckThumb 은 item 이 같으면 다시 그리지 않는다)
 	const binThumb = useMemo(() => new Map((bin ?? []).map((x) => [x.id, { dir: x.path, deck: x.deck, modified: x.at } as LibItem])), [bin]);
 	const fromOf = (it: TrashItem) => (it.keep?.folder && c.folders.some((f) => f.id === it.keep!.folder) ? pathName(it.keep.folder) : "");
@@ -574,8 +563,8 @@ export default function Library({ items, inLib, reload, top, side }: { items: Li
 					<button className="add" onClick={() => addFolder(null)} aria-label={t("folderNew")} title={t("folderNew")}><Ico d={ICON.plus} /></button>
 				</div>
 				<div className="side-tree" role="tree" aria-label={t("libFolders")} onContextMenu={(e) => openMenu(e, [{ label: t("folderNew"), run: () => addFolder(null) }])}>
-					{/* 폴더가 없으면 미분류가 곧 모든 덱이라 숨긴다 */}
-					{c.folders.length > 0 && nav({ k: "unfiled" }, t("libUnfiled"), <Ico d={ICON.inbox} />, counts.get(null) || 0, "unfiled")}
+					{/* 2026.12.04 : 「미분류」 줄을 걷었다(사용자: 폴더를 만들면 미분류가 생기는 게 거슬린다). 덱을 폴더 밖으로 꺼내려면
+					    「폴더」 머리에 끌어 놓거나 「이동 › 폴더 없음」을 고른다 */}
 					{childrenOf(c, null).map((f) => (
 						<FolderRow key={f.id} id={f.id} depth={0} c={c} v={v} open={open} counts={deep.n} over={drag?.over ?? null} lifting={drag?.p.k === "folder" ? drag.p.id : null}
 							renaming={renamingFolder} onRenamed={(id, name) => { setRenamingFolder(null); setCatalog((x) => renameFolder(x, id, name)); }}
@@ -868,8 +857,8 @@ function DeckCard(p: {
 	const title = titleOf(it);
 	const n = <span className="n">{t("slideCount").replace("{n}", String(it.deck?.slides?.length ?? 0))}</span>;
 	const when = ago(it.modified, p.lang);
-	// 들어와 있는 사람: 아래 줄 끝. 지금 공유 중일 때만 — 공유가 끝난 덱에 지난 사람 얼굴이 남아 지금도 들어와 있는 것처럼 보였다
-	//   (2026.12.04 · 사용자). 공유 중인데 아직 아무도 없으면 사람 대신 공유 그림 하나. 지난 기록(hosted)은 그대로 두고 쓰지 않는다
+	// 들어와 있는 사람: 아래 줄 끝. 지금 공유 중일 때만: 공유가 끝난 덱에 지난 사람 얼굴이 남아 지금도 들어와 있는 것처럼 보였다
+	//   (2026.12.04 · 사용자). 공유 중인데 아직 아무도 없으면 사람 대신 공유 그림 하나
 	const people = p.live ?? [];
 	const with_ = p.live && (
 		<span className="with" title={people.length ? t("shareLiveWho").replace("{names}", people.join(", ")) : t("shareLiveNoOne")}>
@@ -966,7 +955,8 @@ const DeckThumb = memo(function DeckThumb({ item }: { item: LibItem }) {
 	// 그림이 읽히기 전에는 빈 틀이 물결친다(스켈레톤). 다 읽히면 살며시 드러난다. 전에는 빈 칸에 쪽이 툭 튀어나왔다 (2026.12.02)
 	const [shown, setShown] = useState(false);
 	const first = item.deck?.slides?.[0]?.file as string | undefined;
-	const size = item.deck?.size || { w: 1280, h: 720 };
+	// 첫 쪽의 크기 (쪽마다 다른 크기 · 2026.12.04): 첫 쪽만 카드뉴스 크기인 덱도 있다
+	const size = item.deck?.slides?.[0]?.size || item.deck?.size || { w: 1280, h: 720 };
 	useLayoutEffect(() => {
 		const el = ref.current!;
 		const ro = new ResizeObserver(() => setWidth(el.clientWidth));
@@ -1018,8 +1008,24 @@ const DeckThumb = memo(function DeckThumb({ item }: { item: LibItem }) {
 		})());
 		return () => { gone = true; off(); frame?.remove(); stop(); };
 	}, [near, key, fresh, item.dir]);
+	// 16:9 가 아닌 덱(세로 · A4 · 카드뉴스)은 칸 안에 그 쪽 모양 그대로, 아래에 맞춰 놓는다. 양옆 · 위의 빈 칸은 칠하지 않는다 (2026.12.04 · 사용자: 세로인데 양옆에 검은 화면이 보인다).
+	//   칸은 그대로 16:9 라 카드 줄의 높이와 제목 줄은 고르다. 테두리 · 고름 · 여는 중 표시는 쪽(.pg)에 그린다
+	const fit = Math.abs(size.w / size.h - 16 / 9) > 0.02;
+	const wait = !!first && !shown;
+	if (fit) {
+		const pw = size.w * k, ph = size.h * k;
+		return (
+			<span className="dthumb fit" ref={ref}>
+				{width > 0 && (
+					<span className={"pg" + (wait ? " skel" : "")} style={{ left: (width - pw) / 2, top: boxH - ph, width: pw, height: ph }}>
+						{shot && first && <img src={shot.url} alt="" draggable={false} onLoad={() => setShown(true)} style={{ left: 0, top: 0, width: pw, height: ph, opacity: shown ? 1 : 0, transition: "opacity 0.18s" }} />}
+					</span>
+				)}
+			</span>
+		);
+	}
 	return (
-		<span className={"dthumb" + (first && !shown ? " skel" : "")} ref={ref}>
+		<span className={"dthumb" + (wait ? " skel" : "")} ref={ref}>
 			{shot && first && width > 0 && (
 				<img src={shot.url} alt="" draggable={false} onLoad={() => setShown(true)}
 					style={{ position: "absolute", left: (width - size.w * k) / 2, top: (boxH - size.h * k) / 2, width: size.w * k, height: size.h * k, opacity: shown ? 1 : 0, transition: "opacity 0.18s" }} />

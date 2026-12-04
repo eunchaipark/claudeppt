@@ -23,7 +23,7 @@ import { useGlide } from "../lib/glide";
 import { api, deckUrl } from "../lib/api";
 import { layerFor, useLayer } from "../lib/layer";
 import { layoutList } from "../lib/layouts";
-import { type Deck, SLIDE_STATUSES, type SlideStatus } from "../lib/deck";
+import { type Deck, type SlideStatus, slideSize } from "../lib/deck";
 import { ranges } from "../lib/sections";
 import { appCmd } from "../lib/appCmd";
 import { hfOf, slideIndex } from "../lib/headerFooter";
@@ -43,28 +43,30 @@ import { SketchBoard } from "./Sketch";
 import { AssignBoard, AssignTag, EditingNote, SlideFaces, StageFaces, assignItems } from "./Collab";
 import { useCollab, useFrameMode, useRole } from "../lib/collab";
 import { CheckBar, CheckMarks, PageGuides } from "./CheckMarks";
+import { statusItems } from "../lib/slideStatus";
 import { ClaudeMarks, ClaudeStatus, RAIL_LABEL, useClaudeRail } from "./ClaudeMarks";
 import { remote } from "../lib/transport";
 import { useSettings } from "../lib/settings";
 import Talk, { openTalk, useTalkFold } from "./Talk";
 import { AnimPane, useAnimPane } from "./AnimPane";
 import { hoverObj, objLabel, type ObjRow, SelPane, SelTrail, useSelPane } from "./SelPane";
+import { FmtPane, useFmtPane } from "./FmtPane";
 import { useEq } from "./Equation";
 import { ShowSetupHost } from "./ShowSetup";
 import { InkKeep } from "./ShowTools";
 import { NotesPane, SlideShow, StageStatus, stageAt, startShow, useLiveZoom, useView, useWheelNav, zoomAnchor, zoomWheel } from "./Show";
-import { StageGuides, useSnapSync } from "./Rulers";
+import { gridKey, guideItems, StageGuides, useSnapSync } from "./Rulers";
 import { useGrid } from "../lib/grid";
 import { SectionHead, sectionItems, setViewMode, useSections } from "./Sections";
 import { FontReplaceDialog } from "./FontReplace";
-import { SlideSizeDialog } from "./DesignTools";
+import { SlideSizeDialog, slideSizeMenu } from "./DesignTools";
 import { Outline, useOutline } from "./Outline";
 import { FindBar, useFind } from "./Find";
 import { compAct, compItems } from "./CompMenu";
 import { PaintBox } from "./Paints";
 import { TplReview } from "./TplReview";
 import { useZoomThumbs } from "./Zoom";
-import { bakeHost, bakeWidth, digest, dropCardShot, dropShots, keepLive, liveAsk, putShot, releaseBakes, takeSlot, useThumbs } from "../lib/thumbs";
+import { bakeHost, bakeWidth, digest, dropCardShot, dropShots, keepLive, liveAsk, putShot, quietBakes, releaseBakes, takeSlot, useThumbs } from "../lib/thumbs";
 import { pickedIds, pickSlides, useRailSel } from "../lib/railSel";
 import { inkState, recognize, smoothPath, splitStroke, triangleInk, useInk } from "../lib/slideInk";
 import { useInkMath } from "./InkMath";
@@ -112,25 +114,33 @@ function useBox(ref: React.RefObject<HTMLElement | null>): { w: number; h: numbe
 	return box;
 }
 
+/** 쪽 파일 하나에 깔 층 파일: 「마스터|레이아웃」(덱 기준 경로). 깔 것이 없으면(마스터도 덱 파일인 레이아웃도 없다 · 배경 그래픽 숨기기) 빈 글 */
+function layerFilesOf(d: Deck | null, file: string): string {
+	const i = d ? slideIndex(d, file) : -1, ref = i >= 0 ? d!.slides[i] : undefined;
+	const lay = d && ref ? layoutList(d).find((l) => l.id === ref.layout)?.file : undefined;
+	return d && ref && !ref.hideBg && (d.master || lay) ? `${d.master ?? ""}|${lay ?? ""}` : "";
+}
+
 /** 쪽 파일 하나의 마스터 · 레이아웃 층 HTML (layer.ts) — 읽는 동안은 null. 층에 드는 것(마스터 · 그 쪽 레이아웃 · 배경 그래픽 숨기기 · 틀 파일 번호)이 바뀔 때만 다시 읽는다 */
 function useLayerHtml(file: string): string | null {
-	// 깔 것이 없으면(마스터도 덱 파일인 레이아웃도 없다 · 배경 그래픽 숨기기) 빈 열쇠 — 읽지 않는다
-	const key = useDeck((s) => {
-		const d = s.deck, i = d ? slideIndex(d, file) : -1, ref = i >= 0 ? d!.slides[i] : undefined;
-		const lay = d && ref ? layoutList(d).find((l) => l.id === ref.layout)?.file : undefined;
-		return d && ref && !ref.hideBg && (d.master || lay) ? `${d.master ?? ""}|${lay ?? ""}` : "";
-	});
+	return useLayerRead(file).html;
+}
+
+/** 층 HTML 과 그것이 어느 층 파일 묶음(「마스터|레이아웃」)에서 읽은 것인지. 레이아웃을 바꾸면 새 층을 다 읽을 때까지 html 은 옛 층이다 */
+function useLayerRead(file: string): { html: string | null; of: string } {
+	// 깔 것이 없으면 빈 열쇠: 읽지 않는다
+	const key = useDeck((s) => layerFilesOf(s.deck, file));
 	const rev = useLayer((s) => s.rev);
-	const [html, setHtml] = useState<string | null>(null);
+	const [read, setRead] = useState<{ html: string | null; of: string }>({ html: null, of: "" });
 	useEffect(() => {
 		const { dir, deck } = useDeck.getState();
 		const i = deck ? slideIndex(deck, file) : -1;
-		if (!deck || i < 0 || !key) return setHtml((h) => (h ? "" : h));
+		if (!deck || i < 0 || !key) return setRead((r) => (r.html ? { html: "", of: key } : r));
 		let on = true;
-		void layerFor(deck, i, (rel) => api.readText(dir, rel)).then((h) => { if (on) setHtml(h); });
+		void layerFor(deck, i, (rel) => api.readText(dir, rel)).then((h) => { if (on) setRead({ html: h, of: key }); });
 		return () => { on = false; };
 	}, [file, key, rev]);
-	return html;
+	return read;
 }
 
 /** 담당이 아니라 내용 없이 자리만 받은 쪽 (2026.11.27 collab.rs limit_view) — 쪽 그림 대신. 소유자가 「담당 쪽만 보이기」를 켠 사람에게만 생긴다 */
@@ -249,11 +259,14 @@ export function SlideFrame({ file, rev, width, height, w, h, onWin, revHash, onP
  *  2026.12.02 : 넘길 때마다 쪽 HTML · 글꼴을 새로 읽어 그린 뒤에야 바뀌어, 휠을 잇달아 굴리면 옛 쪽에 멈췄다가 한꺼번에 건너뛰었다.
  *  보이는 창 하나만 불투명하고 나머지는 투명(opacity 0) · 누름을 받지 않는다. visibility: hidden 이나 화면 밖으로 두면
  *  브라우저(Chromium)가 남의 출처 창의 그리기를 멈출 수 있어 다 그려졌다는 답(settle · rAF 두 번)이 늦는다.
- *  onWin 이 없으면 보기 전용 쪽(썸네일)이다. onGone — 이것이 통째로 내려갈 때 (새 창이 옛 창을 걷을 때는 부르지 않는다).
- *  onReady — 지금 쪽이 다 그려졌을 때. 쪽 목록 그림과 앞뒤 쪽 미리 읽기를 그때 푼다 (2026.12.04) */
+ *  onWin 이 없으면 보기 전용 쪽(썸네일)이다. onGone: 이것이 통째로 내려갈 때 (새 창이 옛 창을 걷을 때는 부르지 않는다).
+ *  onReady: 지금 쪽이 다 그려졌을 때. 쪽 목록 그림과 앞뒤 쪽 미리 읽기를 그때 푼다 (2026.12.04).
+ *  poster: 지금 쪽의 쪽 목록 그림. 지금 쪽 창이 아직이면 옛 쪽 · 빈 틀 위에 이것을 쪽 크기로 늘여 보인다 (2026.12.04).
+ *  휠을 빨리 굴려 미리 읽은 앞뒤 쪽을 넘어가면 새 창이 그려질 때까지(실측 최대 0.4초) 옛 쪽에 멈춰 있었다. 그동안 누름은 그림이 받는다.
+ *  보이는 것은 새 쪽인데 밑의 옛 쪽이 눌려 고쳐지지 않게 */
 type Layer = { k: string; file: string; rev: number; revHash?: string; at?: number };
 export type Warm = { file: string; rev: number; at: number };
-export function SwapFrame({ file, rev, revHash, at, warm, onWin, onGone, onReady, asleep, ...size }: { file: string; rev: number; revHash?: string; at?: number; warm?: Warm[]; width: number; height?: number; w: number; h: number; bleed?: Bleed; onWin?: (win: Window, file: string, rev: number) => void; onGone?: () => void; onReady?: () => void; asleep?: boolean }) {
+export function SwapFrame({ file, rev, revHash, at, warm, onWin, onGone, onReady, asleep, poster, ...size }: { file: string; rev: number; revHash?: string; at?: number; warm?: Warm[]; width: number; height?: number; w: number; h: number; bleed?: Bleed; onWin?: (win: Window, file: string, rev: number) => void; onGone?: () => void; onReady?: () => void; asleep?: boolean; poster?: string }) {
 	const keyOf = (f: string, r: number) => `${f}|${r}|${revHash || ""}`;
 	const cur: Layer = { k: keyOf(file, rev), file, rev, revHash, at };
 	const [, redraw] = useReducer((n: number) => n + 1, 0);
@@ -291,9 +304,12 @@ export function SwapFrame({ file, rev, revHash, at, warm, onWin, onGone, onReady
 	// 아직 다 그려진 창이 하나도 없다(처음 뜰 때) — 읽는 창은 숨기고 쪽 크기의 빈 틀(스켈레톤)을 보인다.
 	// 전에는 읽는 동안의 빈 창이 그대로 보여, 덱을 열거나 쪽 목록을 굴리면 빈 칸에 글 · 그림이 조각조각 튀어나왔다 (2026.12.02)
 	const blank = !ready.current.has(v.k);
+	const sheetH = size.height ?? (size.width * size.h) / size.w;
+	// 다른 쪽으로 넘어갈 때(또는 처음 뜰 때)만. 같은 쪽을 고쳐 다시 읽는 동안은 보이던 창이 더 새 모습이다. 쪽 목록 그림은 아직 고치기 전 모습일 수 있다
+	const posterOn = !!poster && !ready.current.has(cur.k) && (blank || v.file !== cur.file);
 	return (
 		<>
-			{blank && <div className="slide-skel" aria-hidden style={{ width: size.width, height: size.height ?? (size.width * size.h) / size.w }} />}
+			{blank && !posterOn && <div className="slide-skel" aria-hidden style={{ width: size.width, height: sheetH }} />}
 			{layers.map((l) => {
 				const on = l.k === v.k && !blank;
 				return (
@@ -320,6 +336,7 @@ export function SwapFrame({ file, rev, revHash, at, warm, onWin, onGone, onReady
 					</div>
 				);
 			})}
+			{posterOn && <img className="slide-poster" src={poster} alt="" draggable={false} style={{ width: size.width, height: sheetH }} />}
 		</>
 	);
 }
@@ -443,22 +460,6 @@ function dragSlide(e: React.DragEvent, id: string) {
 	e.dataTransfer.effectAllowed = "copyMove";
 }
 
-/** 쪽 상태 하위 메뉴 — 고른 쪽들의 상태를 한 걸음으로 바꾼다. 모두 같은 상태면 그 줄에 표 (2026.12.03 · Figma 「Ready for dev」) */
-function statusItems(ids: string[], t: ReturnType<typeof useT>): MenuItem & { sub: MenuItem[] } {
-	const st = useDeck.getState();
-	const slides = (st.deck?.slides ?? []).filter((s) => ids.includes(s.id));
-	const now = slides.every((s) => s.status === slides[0]?.status) ? slides[0]?.status ?? null : undefined;
-	const put = (v: SlideStatus | null) => void st.editDeck((d) => ({ ...d, slides: d.slides.map((s) => (ids.includes(s.id) ? { ...s, status: v ?? undefined } : s)) }));
-	return {
-		label: t("statusMenu"),
-		sub: [
-			{ label: t("statusNone"), checked: now === null, run: () => put(null) },
-			"-",
-			...SLIDE_STATUSES.map((v): MenuItem => ({ label: t(`status_${v}`), checked: now === v, run: () => put(v) })),
-		],
-	};
-}
-
 /** 쪽 상태 표 — 쪽 목록 번호 칸. 상태가 없으면 아무것도 그리지 않는다. 누르면 그 자리에서 상태를 바꾼다 (2026.12.03 · 전에는 우클릭 하위 메뉴뿐이었다) */
 function StatusTag({ id, status, readOnly }: { id: string; status?: SlideStatus; readOnly: boolean }) {
 	const t = useT();
@@ -514,7 +515,7 @@ function slideItems(i: number, n: number, t: ReturnType<typeof useT>, more: Menu
 		{ label: t("insertBelow"), run: () => st.addSlide(i + 1) },
 		{ label: t("duplicate"), run: () => st.duplicateSlide(i) },
 		{ label: t("skipSlide"), checked: !!st.deck?.slides[i]?.skip, run: () => st.toggleSkip(i) },
-		...(st.deck?.slides[i] ? [statusItems([st.deck.slides[i].id], t)] : []),
+		...(st.deck?.slides[i] ? [statusItems([st.deck.slides[i].id], t), slideSizeMenu([st.deck.slides[i].id], t)] : []),
 		"-",
 		{ label: t("moveUp"), run: () => st.moveSlide(i, i - 1), disabled: i === 0 },
 		{ label: t("moveDown"), run: () => st.moveSlide(i, i + 2), disabled: i >= n - 1 },
@@ -539,6 +540,7 @@ function multiItems(ids: string[], t: ReturnType<typeof useT>): MenuItem[] {
 		{ label: t("duplicateN").replace("{n}", n), run: () => { for (const k of [...at].reverse()) void st.duplicateSlide(k); } },
 		{ label: t("skipSlide"), checked: hidden, run: () => void st.editDeck((d) => ({ ...d, slides: d.slides.map((s) => (ids.includes(s.id) ? { ...s, skip: hidden ? undefined : true } : s)) })) },
 		statusItems(ids, t),
+		slideSizeMenu(ids, t),
 		"-",
 		{ label: t("removeSlidesN").replace("{n}", n), kbd: "Delete", danger: true, run: () => st.removeSlides(ids), disabled: at.length >= slides.length },
 	];
@@ -641,6 +643,8 @@ export default function Workspace() {
 		const k = (e: KeyboardEvent) => {
 			const tgt = e.target as Element;
 			if (e.key === "F5") { showKey(e.shiftKey, e.altKey); e.preventDefault(); return; }
+			// Alt+F9 안내선 · Shift+F9 눈금선 (PowerPoint 와 같다 · Rulers.tsx). 요청칸 · 찾기 칸에서 치는 중이면 넘긴다
+			if (e.key === "F9" && !e.ctrlKey && !tgt.closest?.("input, textarea, [contenteditable]") && gridKey(e.altKey, e.shiftKey)) { e.preventDefault(); return; }
 			if (e.ctrlKey && !e.altKey && barKey(e.key)) { e.preventDefault(); return; }
 			if (tgt.closest?.("input, textarea, [contenteditable]") || e.ctrlKey || e.altKey || e.metaKey) return;
 			if (!toolKey(e.key) && !navKey(e.key)) {
@@ -861,6 +865,8 @@ function Rail() {
 
 	return (
 		<nav className="rail" ref={listRef} aria-label={t("slides")}
+			// 굴리는 동안은 쪽 그림을 새로 굽지 않고, 멈추면 그때 보이는 쪽부터 굽는다 (thumbs.ts quietBakes · 2026.12.04)
+			onScroll={() => quietBakes(250)}
 			onKeyDown={(e) => {
 				if (preview || (e.target as Element).closest?.("input, textarea, [contenteditable]")) return;
 				const order = live.slides.map((s) => s.id);
@@ -925,9 +931,9 @@ function Rail() {
 							<SlideFaces slideId={sl.id} />
 							{!preview && <button className="at" onClick={() => mentionSlide(i + 1)} title={`${t("mention")} (@${i + 1})`} aria-label={`${t("mention")} @${i + 1}`}>@</button>}
 						</div>
-						<button className={"thumb" + (claudeAt.has(sl.file) && !preview ? " claude-" + claudeAt.get(sl.file) : "")} draggable={false} onPointerDown={(e) => railDrag(e, i)}
+						<button className={"thumb" + (claudeAt.has(sl.file) && !preview ? " claude-" + claudeAt.get(sl.file) : "")} style={{ "--ar": slideSize(deck, sl).w / slideSize(deck, sl).h } as React.CSSProperties} draggable={false} onPointerDown={(e) => railDrag(e, i)}
 							onClick={(e) => { if (!dragged.current) pick(e, i); }} aria-pressed={!preview && picked.size > 1 ? picked.has(sl.id) : undefined} title={[sl.title || `${i + 1}`, vs && vdiff ? `#${vdiff.base.n} ${vs === "added" ? t("vsAdded") : t("vsChangedOne")}` : "", lastFiles.has(sl.file) ? t("changed") : ""].filter(Boolean).join(" · ")} aria-current={i === current}>
-							<ThumbFrame sid={sl.id} file={sl.file} w={deck.size.w} h={deck.size.h} revHash={preview?.hash} />
+							<ThumbFrame sid={sl.id} file={sl.file} w={slideSize(deck, sl).w} h={slideSize(deck, sl).h} revHash={preview?.hash} />
 							{lastFiles.has(sl.file) && !preview && <span className="fresh" aria-label={t("changed")} />}
 							{drag?.i === i && drag.n > 1 && <span className="drag-n" aria-hidden>{drag.n}</span>}
 						</button>
@@ -945,13 +951,21 @@ function Rail() {
 	);
 }
 
+/** 쪽 목록에서 이 미리보기가 보이는 자리에서 얼마나 떨어져 있는가 (px · 보이면 0). 굽기 차례에 쓴다 (thumbs.ts takeSlot prio) */
+function railDistance(el: HTMLElement | null): number {
+	const list = el?.closest(".rail");
+	if (!el || !list) return 0;
+	const r = el.getBoundingClientRect(), v = list.getBoundingClientRect();
+	return r.bottom < v.top ? v.top - r.bottom : r.top > v.bottom ? r.top - v.bottom : 0;
+}
+
 /** 쪽 목록 미리보기는 목록에서 보이는 언저리(위아래 한 화면쯤)에 있을 때만 굽는다.
  *  쪽마다 늘 띄우면 큰 덱(수백 쪽 · 큰 그림)을 여는 순간 iframe 이 쪽 수만큼 원본 크기로 그림을 읽어 웹뷰가 버벅이거나 멈춘다.
  *  내보내기 · 비교 검사는 화면 밖 틀(offscreen)을 따로 쓰므로 이것과 무관하다.
  *  2026.12.02 : 미리보기를 늘 살아 있는 슬라이드 창으로 두던 것을 구운 그림으로 바꿨다 (thumbs.ts). 창은 구울 때만 잠깐 뜨고 내려간다.
  *               보이는 언저리 쪽마다 원본 크기 문서 · 런타임이 돌아 덱 하나에 문서가 20개 남짓이었다 — 이제 무대와 앞뒤 쪽 셋만 남는다.
  *               그림은 덱을 닫을 때까지 남아, 멀리 굴렸다 돌아와도 다시 굽지 않는다.
- *  2026.12.04 : memo — 쪽을 넘기거나 메모를 저장하면 목록 전체가 다시 그려지지만, 파일 · 크기가 그대로인 미리보기는 관찰을 다시 걸지 않는다 */
+ *  2026.12.04 : memo: 쪽을 넘기거나 메모를 저장하면 목록 전체가 다시 그려지지만, 파일 · 크기가 그대로인 미리보기는 관찰을 다시 걸지 않는다 */
 const ThumbFrame = memo(function ThumbFrame({ sid, ...p }: { sid: string; file: string; w: number; h: number; revHash?: string }) {
 	const ref = useRef<HTMLDivElement>(null);
 	// 이 쪽의 rev 만 — 방향키로 요소를 한 칸씩 옮기는 동안은 굽지 않고 멈춘 뒤 한 번 굽는다 (useSlideRev)
@@ -968,8 +982,13 @@ const ThumbFrame = memo(function ThumbFrame({ sid, ...p }: { sid: string; file: 
 	}, []);
 	const id = useDeck((s) => s.id);
 	// 층(마스터 · 레이아웃) · 머리글/바닥글이 바뀌어도 다시 굽는다 — 둘 다 쪽 파일 밖에 있어 rev 가 그대로다
-	// 깔 층이 없는 쪽은 null 로 남는다(useLayerHtml) — 빈 층으로 친다. 층이 늦게 읽히면 열쇠가 바뀌어 한 번 더 굽는다
-	const layer = useLayerHtml(p.file) ?? "";
+	// 깔 층이 없는 쪽은 null 로 남는다(useLayerHtml): 빈 층으로 친다. 깔 층이 있는 쪽은 다 읽을 때까지 굽지 않는다 (2026.12.04).
+	// 전에는 층 없이 한 번 굽고 층이 읽히면 또 구웠다. 디스크에 남기면서는 층 빠진 그림이 다음에 열 때 먼저 보였다
+	const layerFiles = useDeck((s) => layerFilesOf(s.deck, p.file));
+	const layerRead = useLayerRead(p.file);
+	const layer = layerRead.html ?? "";
+	// 레이아웃을 바꾼 직후에는 옛 층이 남아 있다. 새 층 파일 묶음을 다 읽은 뒤에 굽는다 (2026.12.04 · 전에는 옛 층으로 한 번 더 구웠다)
+	const layerReady = !layerFiles || (layerRead.html !== null && layerRead.of === layerFiles);
 	const hf = useDeck((s) => {
 		const d = s.deck, i = d ? slideIndex(d, p.file) : -1;
 		const v = d && i >= 0 ? hfOf(d, i) : null;
@@ -985,18 +1004,34 @@ const ThumbFrame = memo(function ThumbFrame({ sid, ...p }: { sid: string; file: 
 	}, [cssNow]);
 	const bw = width > 0 ? bakeWidth(width) : 0;
 	const slot = `${id}|${p.file}|${p.revHash ?? ""}`;
-	const key = !bw ? null : `${rev}|${css}|${digest(layer)}|${digest(hf)}|${bw}`;
+	const key = !bw || !layerReady ? null : `${rev}|${css}|${digest(layer)}|${digest(hf)}|${bw}`;
 	const shot = useThumbs((s) => s.shots[slot]);
 	const fresh = !!shot && shot.key === key;
 	// 구울 자리를 받은 동안만 슬라이드 창을 띄운다. done — 받은 자리를 돌려주기
 	const [baking, setBaking] = useState(false);
 	const done = useRef<() => void>(() => {});
+	// 디스크에 남긴 그림 (thumbcache.rs · 2026.12.04). 굽기 전에 앱 캐시 폴더에서 먼저 찾고, 없으면 구워서 담는다.
+	// 화면 열쇠의 rev · css 는 이번에 연 동안만 쓰는 수라 빼고 층 · 머리글 · 폭만 소금으로 준다. 쪽 파일 · 서식 · 그림 · 층 파일(deps)은 Rust 가 내용으로 센다.
+	// 지난 판 미리 보기(revHash)와 협업 브라우저(remote)는 쓰지 않는다
+	const disk = useRef<{ key: string; salt: string; deps: string[]; disk: string } | null>(null);
 	useEffect(() => {
+		// 지난 판 미리 보기로 들어가고 나올 때도 다시 찾는다(slot). 전에는 디스크 열쇠가 남아 지난 판 그림이 지금 쪽 그림으로 담겼다 (2026.12.04)
+		disk.current = null;
 		if (!near || !key || fresh || !p.file) return;
-		const stop = takeSlot((release) => { done.current = release; setBaking(true); });
+		let off = false, stop = () => {};
+		// 쪽 크기도 넣는다. 파일이 같아도 크기가 다른 덱이면 그림 비율이 다르다 (2026.12.04)
+		const salt = `${digest(layer)}|${digest(hf)}|${bw}|${p.w}x${p.h}`;
+		const deps = layerFiles.split("|").filter(Boolean);
+		const found = remote || p.revHash ? Promise.resolve(null) : api.thumbCached(id, p.file, salt, deps).catch(() => null);
+		void found.then((d) => {
+			if (off) return;
+			disk.current = d?.key ? { key, salt, deps, disk: d.key } : null;
+			if (d?.png) return void putShot(slot, key, "data:image/png;base64," + d.png);
+			stop = takeSlot((release) => { done.current = release; setBaking(true); }, () => railDistance(ref.current));
+		});
 		// 열쇠가 바뀌면 지난 굽기를 걷는다. 새 자리를 받으면 다시 띄운다
-		return () => { stop(); setBaking(false); };
-	}, [near, key, fresh, p.file]);
+		return () => { off = true; stop(); setBaking(false); };
+	}, [near, key, fresh, slot]);
 	useEffect(() => () => done.current(), []);
 	// mine — 그 굽기가 받았던 자리. 굽는 사이 열쇠가 바뀌어 새 굽기가 자리를 받았으면 지난 굽기는 새 굽기를 걷지 않는다.
 	// 2026.12.03 : 전에는 지난 굽기가 끝나며 새 굽기의 창과 자리까지 걷어, 다음 편집까지 쪽 그림이 옛 모습으로 멈춰 있었다
@@ -1008,6 +1043,7 @@ const ThumbFrame = memo(function ThumbFrame({ sid, ...p }: { sid: string; file: 
 	};
 	const bake = (win: Window) => {
 		const want = key!, mine = done.current;
+		const keep = !p.revHash && disk.current?.key === want ? disk.current : null;
 		void (async () => {
 			try {
 				// 층은 이 쪽 창이 따로 읽어 늦게 깔 수 있다 — 구울 그림에 들어가게 먼저 깔고 기다린다
@@ -1017,7 +1053,11 @@ const ThumbFrame = memo(function ThumbFrame({ sid, ...p }: { sid: string; file: 
 				const live = liveAsk();
 				const r: any = await ask(win, { t: "snapshot", scale: bw / p.w, live: live.known }, 20000);
 				keepLive(r?.live, live.gen);
-				if (r?.data) await putShot(slot, want, r.data);
+				if (r?.data) {
+					await putShot(slot, want, r.data);
+					// 굽기 전에 받은 열쇠로 담는다. 그 사이 쪽이 바뀌었으면 Rust 가 다시 센 열쇠가 달라 담지 않는다
+					if (keep) void api.thumbStore(id, p.file, keep.salt, keep.deps, keep.disk, r.data).catch(() => {});
+				}
 			} catch { /* 굽지 못하면 지난 그림을 그대로 둔다 — 다음에 쪽이 바뀌면 다시 굽는다 */ }
 			finally { finish(mine); }
 		})();
@@ -1053,7 +1093,9 @@ function Stage() {
 	const tool = useDeck((s) => s.tool);
 	// 비교 렌즈는 한 쪽 무대에만 있다 — 비교 중에는 이어 보기를 잠시 접는다
 	const flow = flowOn && !compare;
-	const wheel = useWheelNav();
+	const wheelNav = useWheelNav();
+	// 휠로 쪽을 넘기는 동안은 쪽 목록 그림을 새로 굽지 않는다. 굽는 창이 뜨는 일이 넘기기와 겹쳐 끊기지 않게 (thumbs.ts quietBakes · 2026.12.04)
+	const wheel = (dy: number, mode = 0) => { quietBakes(300); wheelNav(dy, mode); };
 	const canvas = useRef<HTMLDivElement>(null);
 	const box = useBox(canvas);
 	const [active, setActive] = useState<string | null>(null);
@@ -1076,11 +1118,16 @@ function Stage() {
 	selNow.current = selInfo;
 	const selKey = useRef("");
 	const [placing, setPlacing] = useState<string | null>(null);
+	// 쪽에서 옮기기 · 크기 · 회전을 하는 동안: 미니 도구 모음을 걷는다 (rt.js moving · 2026.12.04)
+	const [moving, setMoving] = useState(false);
 	const notesOpen = useView((s) => s.notes);
 	const animPane = useAnimPane((s) => s.open);
 	const selPane = useSelPane((s) => s.open);
+	const fmtPane = useFmtPane((s) => s.open);
 	const findOpen = useFind((s) => s.open);
 	const slide = deck.slides[Math.min(current, deck.slides.length - 1)];
+	// 지금 쪽의 크기 (2026.12.04): 쪽마다 다른 크기를 둘 수 있다. 무대 배율 · 자리 · 핀 · 안내선이 모두 이 크기를 쓴다
+	const size = slideSize(deck, slide);
 	// 이 쪽이 다시 읽혀야 할 때만 무대가 다시 그려지게 숫자만 본다.
 	// rev 맵 전체를 보면, 끌어 놓은 뒤 파일을 쓴 것만으로도 리본 · 무대가 통째로 다시 그려져 끝이 끊긴다 (2026.12.02)
 	const shownRev = useDeck((s) => (slide ? s.frameRev[slide.id] ?? s.rev[slide.id] ?? 0 : 0));
@@ -1091,7 +1138,9 @@ function Stage() {
 	if (at !== way.current.at) way.current = { at, d: at > way.current.at ? 1 : -1 };
 	const nearKey = useDeck((s) => JSON.stringify([at - 1, at + 1, at + 2 * way.current.d].flatMap((i) => {
 		const sl = deck.slides[i];
-		return sl ? [{ file: sl.file, rev: s.frameRev[sl.id] ?? s.rev[sl.id] ?? 0, at: i }] : [];
+		// 크기가 다른 쪽은 미리 읽지 않는다: 미리 띄운 창은 지금 쪽 크기로 그려져, 넘겼을 때 다시 그려야 한다
+		const o = sl && slideSize(deck, sl);
+		return sl && o!.w === size.w && o!.h === size.h ? [{ file: sl.file, rev: s.frameRev[sl.id] ?? s.rev[sl.id] ?? 0, at: i }] : [];
 	})));
 	const warm = useMemo(() => JSON.parse(nearKey) as Warm[], [nearKey]);
 	// 덱을 연 직후에는 보이는 쪽만 읽는다. 앞뒤 쪽을 같이 띄우면 첫 그림이 늦다.
@@ -1106,6 +1155,13 @@ function Stage() {
 		return () => window.clearTimeout(t);
 	}, [deckId]);
 	const stageReady = () => { releaseBakes(); setWarmOn(true); };
+	// 지금 쪽의 쪽 목록 그림: 새 쪽 창이 그려질 때까지 무대에 크게 보인다 (SwapFrame poster)
+	// 쪽 목록 그림이 이 쪽의 지금 rev 로 구운 것일 때만 (열쇠 앞머리가 rev). Claude 가 화면 밖 쪽을 고친 뒤 넘어가면 옛 그림이 잠깐 보였다 (2026.12.04)
+	const slideRev = useDeck((s) => (slide ? s.rev[slide.id] || 0 : 0));
+	const poster = useThumbs((s) => {
+		const shot = slide ? s.shots[`${deckId}|${slide.file}|${preview?.hash ?? ""}`] : undefined;
+		return shot?.key.startsWith(`${slideRev}|`) ? shot.url : undefined;
+	});
 	// 눈금 · 안내선 붙기를 무대 슬라이드 창에 알린다 (Rulers.tsx)
 	const sendSnap = useSnapSync(win);
 
@@ -1113,13 +1169,13 @@ function Stage() {
 	// 아래 여백 — 도구 띠(무대 아래 가운데) 자리. 맞춤 화면에서 띠가 슬라이드를 가리지 않게 비워 둔다 (2026.12.01 StageTools)
 	const foot = preview ? pad : TOOLS_FOOT;
 	// 맞춤 배율 · 지금 배율. 확대해서 쪽이 무대보다 크면 무대를 굴려 본다 (scrolls)
-	const fit = Math.max(0.05, Math.min((box.w - pad * 2) / deck.size.w, (box.h - pad - foot) / deck.size.h));
+	const fit = Math.max(0.05, Math.min((box.w - pad * 2) / size.w, (box.h - pad - foot) / size.h));
 	const zoom = useView((s) => s.zoom);
 	const scale = flow ? fit : zoom ?? fit;
 	const fitRef = useRef(fit), scaleRef = useRef(scale);
 	fitRef.current = fit;
-	const W = deck.size.w * scale, H = deck.size.h * scale;
-	const { left, top, sx: scrollX, sy: scrollY } = stageAt(scale, box.w, box.h, deck.size.w, deck.size.h, pad, foot, null);
+	const W = size.w * scale, H = size.h * scale;
+	const { left, top, sx: scrollX, sy: scrollY } = stageAt(scale, box.w, box.h, size.w, size.h, pad, foot, null);
 	const scrolls = useRef(false);
 	scrolls.current = !flow && (scrollX || scrollY);
 	// 무대 내용의 넓이 — 굴려 보면 굴리는 넓이, 아니면 무대 칸
@@ -1127,12 +1183,12 @@ function Stage() {
 	// 작업 영역 — 슬라이드 창이 무대 칸(굴려 보면 굴리는 넓이)을 꼭 덮는다. 쪽 밖에 둔 개체가 보이고, 쪽 밖에서 시작한 범위 선택 · 끌기가 끊기지 않는다 (PowerPoint 와 같다)
 	// 왼 · 위는 넉넉히 두고 웬만해선 바꾸지 않는다 (steadyBleed)
 	const bleedRef = useRef(NO_BLEED);
-	const bleed = bleedRef.current = steadyBleed(bleedRef.current, bleedOf(cw, ch, left, top, deck.size.w, deck.size.h, scale), scale);
+	const bleed = bleedRef.current = steadyBleed(bleedRef.current, bleedOf(cw, ch, left, top, size.w, size.h, scale), scale);
 
 	// ── 확대/축소 ── 움직이는 동안은 쪽(.sheet)을 transform 으로만 키우고, 다 끝나면 실제 배율로 그린다 (Show.tsx useLiveZoom)
 	const sheet = useRef<HTMLDivElement>(null);
 	const geo = useRef({ bw: 0, bh: 0, w: 0, h: 0, foot: 0 });
-	geo.current = { bw: box.w, bh: box.h, w: deck.size.w, h: deck.size.h, foot };
+	geo.current = { bw: box.w, bh: box.h, w: size.w, h: size.h, foot };
 	// 화면에 보이는 그대로의 배율 · 쪽 자리 · 무대 굴림 (transform 을 빼고). 새 배율로 그릴 때 브라우저가 굴림을 먼저 끝으로 잘라 버리므로
 	// 그때 el.scrollLeft 를 읽으면 늦다 — 2026.12.02 : 단추로 줄여 굴림 끝이 당겨지면 정하는 순간 쪽이 60px 튀었다
 	const shown = useRef({ k: scale, left, top, sl: 0, st: 0 });
@@ -1203,7 +1259,7 @@ function Stage() {
 			if (scrolls.current && canvas.current) return void canvas.current.scrollBy({ left: m.dx || 0, top: m.dy });
 			return wheel(m.dy, m.mode || 0);
 		}
-		if (now && m.t === "key") return void (m.key === "Escape" ? escKey() : m.key === "F5" ? showKey(!!m.shift) : m.bar ? barKey(m.key) : navKey(m.key) || toolKey(m.key));
+		if (now && m.t === "key") return void (m.key === "Escape" ? escKey() : m.key === "F5" ? showKey(!!m.shift) : m.key === "F9" ? void gridKey(!!m.alt, !!m.shift) : m.bar ? barKey(m.key) : navKey(m.key) || toolKey(m.key));
 		// 2026.11.30 : 같은 서식이면 다시 넣지 않는다 — 글을 고치는 동안 글자 하나 · 커서 한 칸마다 같은 것이 와서 무대 · 서식 띠가 통째로 다시 그려졌다
 		if (now && m.t === "sel") {
 			selNow.current = m.info;
@@ -1220,7 +1276,8 @@ function Stage() {
 			return setSelInfo(info);
 		}
 		if (now && m.t === "placing") return setPlacing(m.kind);
-		if (now && m.t === "grab") return relay(src as Window, !!m.on);
+		if (now && m.t === "moving") return setMoving(!!m.on);
+		if (now && m.t === "grab") { if (!m.on) setMoving(false); return relay(src as Window, !!m.on); }
 		// 범위로 고른 뒤 키보드(Delete)가 이 창으로 오게 — 슬라이드 창이 포커스를 달라고 한다
 		if (now && m.t === "focus") {
 			for (const el of document.querySelectorAll("iframe")) if (el.contentWindow === src) { el.focus(); break; }
@@ -1300,7 +1357,7 @@ function Stage() {
 		return () => setStageMorph(null);
 	}, [preview]);
 	// 쪽을 넘기거나 지난 판을 보면 옛 쪽의 고른 것을 내려놓는다 — 새 창이 다시 알린다
-	useEffect(() => { selKey.current = ""; setSelInfo(null); setPlacing(null); }, [slide?.id, preview]);
+	useEffect(() => { selKey.current = ""; setSelInfo(null); setPlacing(null); setMoving(false); }, [slide?.id, preview]);
 	const cmd = (c: string, v?: unknown) => tell(win.current, { t: "cmd", cmd: c, v });
 	// 그리기 대기 중 Esc — 「삽입」 단추를 누른 뒤라 포커스가 앱에 있으면 슬라이드 창이 Esc 를 못 받는다
 	useEffect(() => {
@@ -1335,7 +1392,7 @@ function Stage() {
 			if (c && (!text || c.sys == null || sys === c.sys)) return tell(win.current, { t: "cmd", cmd: "paste", v: c.html, dx: c.slide === sid ? 20 * ++c.n : 0 });
 			if (!text || !deck) return;
 			const esc = (x: string) => x.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-			const { w, h } = deck.size;
+			const { w, h } = size;
 			const html = `<div style="position:absolute;left:${Math.round(w * 0.1)}px;top:${Math.round(h * 0.35)}px;width:${Math.round(w * 0.8)}px">${text.split("\n").map(esc).join("<br>")}</div>`;
 			tell(win.current, { t: "cmd", cmd: "paste", v: html, dx: 0 });
 		});
@@ -1379,13 +1436,16 @@ function Stage() {
 		// 점 편집 중 점 · 선분을 우클릭했다 — PowerPoint 처럼 점 편집 메뉴만 연다 (rt.js ptOp · 2026.12.02)
 		if (hit?.pt && mode === "edit" && !flow && !compare) return openMenu(e, ptItems(hit.pt, t, (v) => cmd("ptOp", v)));
 		// 쪽 밖(작업 영역)을 누른 우클릭이면 핀을 꽂을 자리가 없다
-		const onSlide = (x: number, y: number) => x >= 0 && y >= 0 && x <= deck.size.w && y <= deck.size.h;
+		const onSlide = (x: number, y: number) => x >= 0 && y >= 0 && x <= size.w && y <= size.h;
 		let at = hit && onSlide(hit.x, hit.y) ? { x: hit.x, y: hit.y } : null;
 		const sheet = !flow && canvas.current?.querySelector(".sheet");
-		if (!at && sheet) {
+		// 새 안내선을 둘 자리. 쪽 밖(작업 영역)을 눌렀으면 축마다 쪽 끝으로 당긴다 (「눈금 및 안내선 › 세로 · 가로 안내선 추가」)
+		let gp: { x: number; y: number } | null = at;
+		if (sheet) {
 			const r = sheet.getBoundingClientRect();
 			const x = (e.clientX - r.left) / scale, y = (e.clientY - r.top) / scale;
-			if (onSlide(x, y)) at = { x, y };
+			if (!at && onSlide(x, y)) at = { x, y };
+			gp ??= { x: Math.min(Math.max(x, 0), size.w), y: Math.min(Math.max(y, 0), size.h) };
 		}
 		const i = current;
 		// 글자를 고친 채 누른 우클릭 — 개체 메뉴 대신 글자 서식 (크기 · 자간 · 굵게 · 단락)
@@ -1410,7 +1470,7 @@ function Stage() {
 		//   「정렬」은 「맞춤」과 헷갈려 앞뒤 순서만 「순서 ▸」로 묶는다 (Google 슬라이드와 같다)
 		const order: MenuItem[] = sel?.abs ? (["front", "forward", "backward", "back"] as const).map((v) => ({ label: t(({ front: "rbFront", forward: "rbForward", backward: "rbBackward", back: "rbBack" } as const)[v]), run: () => cmd("arrange", v) })) : [];
 		const pasteItem: MenuItem = { label: t("rbPaste"), kbd: "Ctrl+V", run: () => paste(slide.id) };
-		// 도형 서식은 하위 메뉴로 — 색 칸을 맨 위에 늘어놓으면 메뉴가 다시 화면을 채운다 (2026.12.04)
+		// 도형 서식은 하위 메뉴로: 색 칸을 맨 위에 늘어놓으면 메뉴가 다시 화면을 채운다 (2026.12.04)
 		const shape: MenuItem[] = editing && el ? shapeMenuItems(t, sel, cmd, themeVars) : [];
 		const objEdit: MenuItem[] = editing && el ? [
 			{ label: t("rbCut"), kbd: "Ctrl+X", run: () => cmd("cut") },
@@ -1419,7 +1479,9 @@ function Stage() {
 			{ label: t("rbDup"), kbd: "Ctrl+D", run: () => cmd("dup") },
 			"-",
 			...shape,
-			...(shape.length ? ["-" as const] : []),
+			// 도형 서식 창: PowerPoint 우클릭 「도형 서식」 · 「그림 서식」 (2026.12.04)
+			...(shape.length || sel?.image ? [{ label: t(sel?.image ? "fpPicMenu" : "fpMenu"), run: () => useFmtPane.getState().setOpen(true) }] : []),
+			...(shape.length || sel?.image ? ["-" as const] : []),
 			// 같은 부품을 모두 고르고 · 쓰인 색을 한꺼번에 바꾼다 (Figma 「Select matching layers」 · 「Selection colors」 · 2026.12.03)
 			{ label: t("selectSame"), kbd: "Ctrl+Alt+A", run: () => cmd("selectSame") },
 			{ label: `${t("paintTitle")}…`, run: () => useFind.getState().show("paints") },
@@ -1439,7 +1501,11 @@ function Stage() {
 			"-",
 			// 링크 · 대체 텍스트 (2026.12.01) — PowerPoint 우클릭의 「링크」 · 「대체 텍스트 보기」 자리
 			...(sel ? [{ label: t("linkInsert"), kbd: "Ctrl+K", run: () => useFind.getState().show("link") }, { label: t("altTitle"), run: () => useFind.getState().show("alt") }] : []),
-		] : editing ? [pasteItem, { label: t("rbSelectAll"), kbd: "Ctrl+A", run: () => cmd("selectAll") }] : [];
+		] : editing ? [
+			pasteItem, { label: t("rbSelectAll"), kbd: "Ctrl+A", run: () => cmd("selectAll") },
+			// 빈 곳 우클릭 「눈금 및 안내선」: 누른 자리에 세로 · 가로 안내선을 더한다 (PowerPoint 와 같다 · 2026.12.04)
+			"-", { label: t("rbGridSet"), sub: guideItems(t, gp) },
+		] : [];
 		openMenu(e, [
 			el ? { label: `${t("askEl")} · ${tagWord(el.tag)}`, run: () => askAbout(el.x, el.y, { tag: el.tag, text: el.text, path: el.path }) } : { label: t("mention"), run: () => st.mentionSlide(i + 1) },
 			...(at && !flow && !compare ? [{ label: t("pinHere"), run: () => pinAt(at.x, at.y) }] : []),
@@ -1500,35 +1566,37 @@ function Stage() {
 				{/* 굴려 볼 때 오른쪽 · 아래 여백까지 닿게 하는 자리 */}
 				{scrolls.current && <div aria-hidden style={{ position: "absolute", left: 0, top: 0, width: W + pad * 2, height: H + pad + foot, pointerEvents: "none" }} />}
 				{flow ? <Flow deck={deck} revHash={preview?.hash} /> : box.w > 0 && (
-					<div className="sheet" ref={sheet} style={{ left, top, width: deck.size.w * scale, height: deck.size.h * scale }}>
-						<div style={{ width: deck.size.w * scale, height: deck.size.h * scale, position: "relative" }}>
+					<div className="sheet" ref={sheet} style={{ left, top, width: size.w * scale, height: size.h * scale }}>
+						<div style={{ width: size.w * scale, height: size.h * scale, position: "relative" }}>
 							{/* 작업 영역을 무대 내용 넓이로 잘라 낸다 — 창은 BLEED_STEP 으로 올려 잡아 그보다 크다 (bleedOf) */}
 							<div className="bleed-clip" style={{ position: "absolute", left: -left, top: -top, width: cw, height: ch, overflow: "hidden" }}>
 							<div style={{ position: "absolute", left, top }}>
-								<SwapFrame file={slide.file} rev={shownRev} at={at} warm={warmOn ? warm : []} w={deck.size.w} h={deck.size.h} width={deck.size.w * scale} revHash={preview?.hash} bleed={bleed}
-									onReady={stageReady}
+								<SwapFrame file={slide.file} rev={shownRev} at={at} warm={warmOn ? warm : []} w={size.w} h={size.h} width={size.w * scale} revHash={preview?.hash} bleed={bleed}
+									onReady={stageReady} poster={poster}
 									onWin={(w, file, r) => { win.current = w; setWinN((n) => n + 1); sendSnap(w); const id = useDeck.getState().deck?.slides.find((s) => s.file === file)?.id; if (id) owner.current.set(w, { id, rev: r }); }} />
 							</div>
 							</div>
 						</div>
-						{!preview && !compare && <PageGuides w={deck.size.w} h={deck.size.h} scale={scale} />}
+						{!preview && !compare && <PageGuides w={size.w} h={size.h} scale={scale} />}
 						{!preview && !compare && <CheckMarks slideId={slide.id} scale={scale} />}
 						{!preview && !compare && <ClaudeMarks file={slide.file} scale={scale} win={win} winN={winN} />}
-						{compare && <VersionLens slideId={slide.id} w={deck.size.w} h={deck.size.h} scale={scale} />}
+						{compare && <VersionLens slideId={slide.id} w={size.w} h={size.h} scale={scale} />}
 						{!preview && !compare && (
-							<SlideMarks slideId={slide.id} w={deck.size.w} h={deck.size.h} scale={scale} drawing={mode === "pin" && tool !== "sketch"} active={active} setActive={setActive} onMark={onMark} onPin={pinAt} />
+							<SlideMarks slideId={slide.id} w={size.w} h={size.h} scale={scale} drawing={mode === "pin" && tool !== "sketch"} active={active} setActive={setActive} onMark={onMark} onPin={pinAt} />
 						)}
-						{!preview && !compare && tool === "sketch" && <SketchBoard slideId={slide.id} w={deck.size.w} h={deck.size.h} scale={scale} room={box.h - top - deck.size.h * scale} />}
-						{selInfo && !preview && !compare && tool === "select" && !placing && <FormatBar win={win} info={selInfo} onAsk={askSelected} at={{ left, top, scale, w: box.w, h: box.h }} />}
+						{!preview && !compare && tool === "sketch" && <SketchBoard slideId={slide.id} w={size.w} h={size.h} scale={scale} room={box.h - top - size.h * scale} />}
+						{selInfo && !preview && !compare && tool === "select" && !placing && !moving && <FormatBar win={win} info={selInfo} onAsk={askSelected} at={{ left, top, scale, w: box.w, h: box.h }} />}
 					</div>
 				)}
 				{/* 눈금자 · 눈금선 · 안내선 — 한 장씩 보기에서만 (이어 보기에는 고칠 쪽 하나가 없다) */}
-				{!flow && box.w > 0 && <StageGuides w={deck.size.w} h={deck.size.h} scale={scale} left={left} top={top} readOnly={!!preview || !!compare} />}
+				{!flow && box.w > 0 && <StageGuides w={size.w} h={size.h} scale={scale} left={left} top={top} readOnly={!!preview || !!compare} />}
 			</div>
 			{/* 애니메이션 창 — PowerPoint 처럼 무대 오른쪽에 붙어 슬라이드 자리를 줄인다 (2026.12.01) */}
 			{animPane && !preview && !flow && !compare && <AnimPane win={win} />}
 			{/* 선택 창 — 애니메이션 창과 같은 자리. 둘 다 열면 나란히 선다 (2026.12.01) */}
 			{selPane && !preview && !flow && !compare && <SelPane win={win} />}
+			{/* 도형 서식 창: 같은 자리 (2026.12.04 · 우클릭 「도형 서식…」 · 도형 서식 › 서식 창) */}
+			{fmtPane && !preview && !flow && !compare && <FmtPane win={win} info={mode === "edit" ? selInfo : null} />}
 			</div>
 			{/* 스케치 중에는 도구 띠를 걷는다 — 스케치 판이 제 도구 줄을 갖고, 두 줄이 같이 서면 어느 펜인지 헷갈린다 */}
 			{/* 도구 띠 — 무대 아래 가운데. 한 쪽 보기 · 이어 보기 모두 같은 자리다 (굴려도 남는다) */}
@@ -1816,10 +1884,21 @@ function Flow({ deck, revHash }: { deck: Deck; revHash?: string }) {
 	// 앱이 지금 쪽으로 스크롤해 가는 중이면 그 목적지(px). 가는 길에 지나는 쪽을 지금 쪽으로 잡지 않는다 — 안 그러면 중간 쪽에서 멈춘다.
 	// 사용자가 도중에 휠을 굴리면 목적지에 닿지 않으므로 잠시 뒤 놓아준다
 	const aim = useRef<{ y: number; until: number } | null>(null);
+	// 쪽마다 자리 · 크기 (2026.12.04 쪽마다 다른 크기): 덱 크기 쪽이 flowWidth 너비가 되는 배율로 모든 쪽을 그린다. 그래야 크기 차이가 보인다.
+	// 그 배율로 무대보다 넓어지는 쪽만 무대 너비로 줄인다
 	const width = flowWidth(box.w, deck);
-	const height = (width * deck.size.h) / deck.size.w;
-	const step = height + FLOW_GAP;
-	const topOf = (i: number) => FLOW_PAD + i * step;
+	const items = useMemo(() => {
+		const k = width / deck.size.w, maxW = Math.max(160, box.w - FLOW_SIDE * 2);
+		let y = FLOW_PAD;
+		return deck.slides.map((sl) => {
+			const s = slideSize(deck, sl), w = Math.min(maxW, s.w * k), h = (w * s.h) / s.w;
+			const it = { top: y, w, h, s };
+			y += h + FLOW_GAP;
+			return it;
+		});
+	}, [deck, width, box.w]);
+	const topOf = (i: number) => (i < items.length ? items[i].top : items.length ? items[items.length - 1].top + items[items.length - 1].h + FLOW_GAP : FLOW_PAD);
+	const height = items[Math.min(current, items.length - 1)]?.h ?? 0;
 
 	useEffect(() => {
 		const el = ref.current;
@@ -1839,7 +1918,8 @@ function Flow({ deck, revHash }: { deck: Deck; revHash?: string }) {
 			aim.current = null;
 		}
 		const mid = el.scrollTop + el.clientHeight / 2;
-		const i = Math.max(0, Math.min(deck.slides.length - 1, Math.floor((mid - FLOW_PAD + FLOW_GAP / 2) / step)));
+		const hit = items.findIndex((it) => mid < it.top + it.h + FLOW_GAP / 2);
+		const i = hit < 0 ? deck.slides.length - 1 : hit;
 		if (i !== useDeck.getState().current) { fromScroll.current = true; setCurrent(i); }
 	};
 
@@ -1849,13 +1929,14 @@ function Flow({ deck, revHash }: { deck: Deck; revHash?: string }) {
 				<div ref={keepFrames} style={{ position: "relative", height: topOf(deck.slides.length) - FLOW_GAP + FLOW_PAD }}>
 					{deck.slides.map((sl, i) => {
 						const n = pinN.get(sl.id)?.all ?? 0;
+						const it = items[i];
 						const pinHere = async (x: number, y: number, shape?: Shape) => {
 							fromScroll.current = true;
 							setCurrent(i);
 							setActive(await placePin(sl.id, wins.current.get(sl.id) || null, x, y, shape));
 						};
 						return (
-							<div key={sl.id} className={"flow-item" + (i === current ? " on" : "")} style={{ top: topOf(i), left: (box.w - width) / 2, width, height }}
+							<div key={sl.id} className={"flow-item" + (i === current ? " on" : "")} style={{ top: it.top, left: (box.w - it.w) / 2, width: it.w, height: it.h }}
 								draggable={!revHash && !drawing} onDragStart={(e) => dragSlide(e, sl.id)}
 								onClick={() => setCurrent(i)} onDoubleClick={() => { if (drawing) return; setCurrent(i); setFlow(false); }}
 								onContextMenu={(e) => {
@@ -1864,10 +1945,10 @@ function Flow({ deck, revHash }: { deck: Deck; revHash?: string }) {
 									openMenu(e, [{ label: t("openSingle"), run: () => setFlow(false) }, "-", ...slideItems(i, deck.slides.length, t)]);
 								}}>
 								<span className="flow-no mono">{i + 1}{n > 0 && <i title={`${t("pins")} ${n}`} />}</span>
-								<FlowFrame id={sl.id} file={sl.file} w={deck.size.w} h={deck.size.h} width={width} revHash={revHash}
+								<FlowFrame id={sl.id} file={sl.file} w={it.s.w} h={it.s.h} width={it.w} revHash={revHash}
 									onWin={(w) => { if (w) wins.current.set(sl.id, w); else wins.current.delete(sl.id); }} />
 								{!revHash && (
-									<SlideMarks slideId={sl.id} w={deck.size.w} h={deck.size.h} scale={width / deck.size.w} drawing={drawing} active={active} setActive={setActive}
+									<SlideMarks slideId={sl.id} w={it.s.w} h={it.s.h} scale={it.w / it.s.w} drawing={drawing} active={active} setActive={setActive}
 										onMark={(s) => markToPin(s, pinHere)} onPin={pinHere} />
 								)}
 							</div>

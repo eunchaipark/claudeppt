@@ -51,6 +51,8 @@ pub struct Control {
 	agent_token: String,
 	/// 턴 도구가 다룰 수 있는 작업 사본 → 그 폴더로 도는 턴 수. 같은 사본에 두 턴이 겹쳐 돌 수 있어 센다
 	agent_dirs: Mutex<HashMap<String, usize>>,
+	/// 그 가운데 웹 찾기를 켠 턴 수 — 그림 받기(grab.rs)는 이 사본에만 (2026.12.04)
+	agent_web: Mutex<HashMap<String, usize>>,
 }
 
 impl Control {
@@ -60,20 +62,29 @@ impl Control {
 	}
 
 	/// 턴을 띄우기 전에 그 작업 사본을 연다. 돌려준 (포트, 열쇠)를 MCP 다리의 환경 변수로 넘긴다
-	pub fn agent_open(&self, dir: &std::path::Path) -> (u16, String) {
+	pub fn agent_open(&self, dir: &std::path::Path, web: bool) -> (u16, String) {
 		*self.agent_dirs.lock().unwrap().entry(dir_key(&dir.to_string_lossy())).or_default() += 1;
+		if web {
+			*self.agent_web.lock().unwrap().entry(dir_key(&dir.to_string_lossy())).or_default() += 1;
+		}
 		(*self.port.lock().unwrap(), self.agent_token.clone())
 	}
 
 	/// 턴이 끝나면 닫는다. 늦게 온 도구 호출이 끝난 턴의 사본을 그리지 못하게
-	pub fn agent_close(&self, dir: &std::path::Path) {
-		let mut m = self.agent_dirs.lock().unwrap();
+	pub fn agent_close(&self, dir: &std::path::Path, web: bool) {
 		let k = dir_key(&dir.to_string_lossy());
-		if let Some(n) = m.get_mut(&k) {
-			*n -= 1;
-			if *n == 0 {
-				m.remove(&k);
+		let down = |m: &Mutex<HashMap<String, usize>>| {
+			let mut m = m.lock().unwrap();
+			if let Some(n) = m.get_mut(&k) {
+				*n -= 1;
+				if *n == 0 {
+					m.remove(&k);
+				}
 			}
+		};
+		down(&self.agent_dirs);
+		if web {
+			down(&self.agent_web);
 		}
 	}
 }
@@ -84,7 +95,7 @@ fn dir_key(d: &str) -> String {
 }
 
 /// 턴 도구가 부를 수 있는 명령. 화면(remote.ts)에는 「agent_」를 붙여 넘긴다
-pub const AGENT_CMDS: &[&str] = &["look", "measure", "pptx", "icon", "fonts"];
+pub const AGENT_CMDS: &[&str] = &["look", "measure", "pptx", "icon", "image", "fonts"];
 
 /// 통로를 연다. control.json 은 화면이 준비된 뒤(remote_ready) 쓴다
 pub fn start(app: &AppHandle) -> Res<()> {
@@ -127,7 +138,7 @@ fn handle(app: &AppHandle, line: &str) -> Value {
 		return json!({ "ok": true, "data": { "pid": std::process::id(), "version": app.package_info().version.to_string(), "enabled": on } });
 	}
 	if !on {
-		return json!({ "ok": false, "error": "앱의 「설정 › Claude Code 연결 › 명령 받기」가 꺼져 있다" });
+		return json!({ "ok": false, "error": "앱의 「설정 › 에이전트 › 명령 받기」가 꺼져 있다" });
 	}
 	let started = chrono::Local::now();
 	let reply = forward(app, &ctl, cmd, &req["args"]);
@@ -165,6 +176,10 @@ fn agent(app: &AppHandle, ctl: &Control, req: &Value) -> Value {
 	let dir = req["args"]["dir"].as_str().unwrap_or("");
 	if dir.is_empty() || !ctl.agent_dirs.lock().unwrap().contains_key(&dir_key(dir)) {
 		return json!({ "ok": false, "error": "이 폴더에서 도는 턴이 없다" });
+	}
+	// 그림 받기는 화면에 넘기지 않고 여기서 한다 (grab.rs). 웹 찾기를 켠 턴만
+	if cmd == "image" {
+		return if ctl.agent_web.lock().unwrap().contains_key(&dir_key(dir)) { crate::grab::run(dir, &req["args"]) } else { crate::grab::off() };
 	}
 	forward(app, ctl, &format!("agent_{cmd}"), &req["args"])
 }
@@ -226,7 +241,7 @@ pub fn remote_set_enabled(state: State<Control>, on: bool) {
 	state.enabled.store(on, Ordering::Relaxed);
 }
 
-/// 설정 화면 「에이전트 스킬」 — 아는 에이전트마다의 자리와 사용자가 더한 폴더(extra)의 설치 상태 (2026.12.02)
+/// 설정 화면 「에이전트」의 스킬 칸: 아는 에이전트마다의 자리와 사용자가 더한 폴더(extra)의 설치 상태 (2026.12.02)
 #[tauri::command]
 pub fn skill_list(extra: Vec<String>) -> Vec<Value> {
 	let mut out: Vec<Value> = crate::cli::SKILL_AGENTS
@@ -259,7 +274,7 @@ pub fn skill_remove(dir: String) -> Res<()> {
 
 /// 앱이 뜰 때 깔린 에이전트 스킬을 이 판으로 맞춘다 (2026.12.02).
 /// 스킬은 실행 파일에 담긴 SKILL.md · 꾸러미의 사본이라 앱만 새 판으로 올리면 에이전트는 옛 판의 명령을 읽는다.
-/// 전에는 사용자가 「설정 › 에이전트 스킬」을 열어 「업데이트」를 눌러야 맞았다. 깔지 않은 자리에 새로 깔지는 않는다.
+/// 전에는 사용자가 설정의 스킬 화면을 열어 「업데이트」를 눌러야 맞았다. 깔지 않은 자리에 새로 깔지는 않는다.
 /// 개발판(debug)은 하지 않는다 — 시험으로 띄울 때마다 설치한 앱의 스킬이 개발판 실행 파일을 부르게 바뀐다
 pub fn refresh_skills(app: &AppHandle) {
 	if cfg!(debug_assertions) {

@@ -15,7 +15,7 @@
 //   텍스트 방향 · 단 · 여백  writing-mode(tdir) · column-count(cols) · padding(inset). 뽑기에서 글상자 vert · numCol · 안쪽 여백으로 (colText 는 단을 나눈 문단들을 글상자 하나로)
 //   개체 틀               레이아웃의 빈 개체 틀(data-ph)은 편집 화면에서만 점선 테두리 · 안내 글(::before) — 쇼 · 뽑기 · 굽기에는 없다 (layouts.ts)
 //   그림 서식             자르기(object-view-box) · 가로 세로 비율 · 도형에 맞춰 자르기 · 밝기 · 대비 · 회색조(filter) · 원래대로. PPTX 는 그림 그대로 + 서식(picItem)
-//                         강조색으로 다시 칠하기(recolorDefs · SVG 필터) · 배경 제거 · 꾸밈 효과로 만든 그림으로 바꾸기(picFile)
+//                         강조색으로 다시 칠하기(recolorDefs · SVG 필터) · 배경 제거로 만든 그림으로 바꾸기(picFile)
 //   차트                  data-chart(JSON) 로 SVG 그리기 · 리본 「차트」 명령(chart) · 뽑기에서 PowerPoint 차트 항목으로
 //   머리글/바닥글         날짜 · 바닥글 · 슬라이드 번호를 쪽 위에 따로 그린다 (.slide 밖 — 원본에 되쓰지 않고 자식 번호 길도 그대로). 뽑기가 그 자리를 잰다
 //   마스터 · 레이아웃 층  앱이 보낸 마스터 · 레이아웃 도형(layer)을 쪽 바탕 위 · 쪽 내용 아래에 깐다 (#deck-layer). 자식 번호 길 · 고르기 · 선택 창 · 뽑기 · 점검에서 빠지고 굽기에는 든다 (2026.12.02)
@@ -244,6 +244,9 @@
 		#deck-ui .ab.on { background: #e5482d; border-color: #e5482d; color: #fff }
 		#deck-ui .ab.trig { background: #fff3c4; border-color: #c99a00; color: #7a5a00; }
 		#deck-ui .spin:active { cursor: grabbing }
+		#deck-ui .adj { position: absolute; width: calc(10px / var(--deck-z, 1)); height: calc(10px / var(--deck-z, 1)); margin: calc(-5px / var(--deck-z, 1)) 0 0 calc(-5px / var(--deck-z, 1)); box-sizing: border-box; background: #ffd84a; border: calc(1.5px / var(--deck-z, 1)) solid #7a5a00; border-radius: 50%; pointer-events: auto; cursor: pointer; z-index: 1 }
+		#deck-ui .adj::before { content: ""; position: absolute; inset: calc(-5px / var(--deck-z, 1)) }
+		#deck-ui .adj:hover { background: #ffc400 }
 		.slide iframe { pointer-events: none }
 		[data-deck-live] .slide iframe { pointer-events: auto }`;
 	document.head.appendChild(style);
@@ -306,6 +309,10 @@
 	// holdPost 이면 setStyle 은 화면만 고치고 파일은 아직 쓰지 않는다
 	let flushFmt = () => {};
 	let holdPost = false;
+	// 서식 창 밀대를 끄는 중: 글을 고치는 중이면 끌기 앞 모습을 한 번만 찍는다(liveMark). noMark 인 동안은 editMark 가 찍지 않는다 (2026.12.04)
+	let liveMark = false, noMark = false;
+	/** 끌기 앞 모습 (liveMark 와 함께) · 처음 값에 놓으면 되돌린다 */
+	let liveSnap = null;
 	const select = (el, others = []) => {
 		flushFmt();
 		if (sel) sel.removeAttribute("data-deck-sel");
@@ -751,6 +758,8 @@
 				dir, align: cs.textAlign === "start" ? "left" : cs.textAlign === "end" ? "right" : cs.textAlign, valign: cs.verticalAlign,
 				pad: [cs.paddingTop, cs.paddingRight, cs.paddingBottom, cs.paddingLeft].map((x) => Math.round(parseFloat(x) * 10) / 10),
 				rowH: Math.round(td.parentElement.getBoundingClientRect().height), colW: Math.round(td.getBoundingClientRect().width), merged: td.colSpan > 1 || td.rowSpan > 1,
+				// 칸의 바탕 색 (표 디자인 › 음영의 지금 색). 표 명령 뒤에는 표를 고른 채 칸만 기억하므로 고른 것의 채우기와 다르다 (2026.12.04)
+				fill: color(cs.backgroundColor)?.hex || null,
 			} : null,
 		};
 	};
@@ -813,6 +822,8 @@
 			tag: el.tagName.toLowerCase(), editing: !!edit, box: canMove(b), abs: movable(b), flex: bs.display.includes("flex"), image: b.tagName === "IMG",
 			geom: b.getAttribute?.("data-shape") || null, arrow: b.hasAttribute?.("data-arrow") || false, pointEdit: !!pts && pts.el === b,
 			heads: b.hasAttribute?.("data-arrow") ? headsOf(b) : null,
+			// 조절점: 모양 도형의 조절값 · 네모의 모서리 반지름과 그 끝 (서식 창 밀대 · 2026.12.04). 여러 개를 골랐으면 없다
+			adj: !edit && !more.length ? adjInfo(b) : null,
 			// 바탕 채우기 — 그라데이션 · 그림 · 질감이면 그 갈래 (채우기 판이 눌린 칸을 보인다)
 			fillKind: /gradient\(/.test(bs.backgroundImage) ? "gradient" : /url\(/.test(bs.backgroundImage) ? (bs.backgroundRepeat.startsWith("repeat") ? "texture" : "picture") : null,
 			eq: el.closest?.("[data-eq]")?.getAttribute("data-eq") ?? null,
@@ -834,7 +845,7 @@
 			// 그림 서식 — 자른 몫(위 · 오른쪽 · 아래 · 왼쪽, 원본에 대한 비율) · 밝기 · 대비 · 회색조 · 자르는 중
 			// 배경 제거 · 꾸밈 효과 — 그림 주소 · 원본 · 값 (앱이 원본에서 새 그림을 만든다 · PicTools.tsx)
 			pic: b.tagName === "IMG" ? { crop: cropOf(b).map((x) => Math.round(x * 1000) / 1000), ...picFx(b), cropping: cropping === b, ratio: b.naturalWidth && b.naturalHeight ? b.naturalWidth / b.naturalHeight : 0,
-				src: b.getAttribute("src") || "", orig: b.getAttribute("data-pic-orig"), bg: b.getAttribute("data-pic-bg"), art: b.getAttribute("data-pic-fx") } : null,
+				src: b.getAttribute("src") || "", orig: b.getAttribute("data-pic-orig"), bg: b.getAttribute("data-pic-bg") } : null,
 			// 차트 — 고른 것이 차트 상자(또는 그 안)면 그 값. 리본 「차트 디자인」 탭이 선다
 			chart: chartOf(chartBox(b) || chartBox(el)),
 			merged: (() => { const td = el.closest?.("td, th") || (lastCell?.isConnected && el.contains(lastCell) ? lastCell : null); return !!td && (td.colSpan > 1 || td.rowSpan > 1); })(),
@@ -901,6 +912,7 @@
 			if (tblGridOn) drawTblGrid();
 		}
 		if (pts || ptHandles.length) drawPts();
+		placeAdj();
 		placeCrop();
 		for (const h of handles) h.style.display = "none";
 		spin.style.display = "none";
@@ -1107,7 +1119,7 @@
 	};
 	/** 글을 바꾸기 직전에 부른다. kind 가 "type"(치기) · "del"(지우기)이면 같은 종류가 1.5초 안에 이어질 때 한 걸음으로 묶는다 */
 	const editMark = (kind = "op") => {
-		if (!edit) return;
+		if (!edit || noMark) return;
 		const now = Date.now(), joined = kind !== "op" && kind === eh.kind && now - eh.at < 1500;
 		eh.kind = kind;
 		eh.at = now;
@@ -1293,27 +1305,38 @@
 	// 내보낼 때 바깥 상자는 PowerPoint 도형, <p> 는 그 위 글상자가 되어 한 그룹으로 묶인다
 	const SHAPE = "display:flex;align-items:center;justify-content:center;text-align:center;padding:12px 16px;background:var(--accent, #2f6fde);color:var(--paper, #fff)";
 	// 모양 도형 — PowerPoint 기본 도형과 같은 꼭짓점을 px 로 잘라 그린다 (clip-path). 내보낼 때 data-shape 이름 그대로 PowerPoint 도형이 되어 PowerPoint 에서도 고칠 수 있다.
-	// 꼭짓점은 PowerPoint 도형 정의의 기본 조절값을 따랐다 (화살촉 · 모서리는 짧은 변 s 의 비율). 크기를 바꾸면 다시 깎는다 (reshape)
+	// 꼭짓점은 PowerPoint 도형 정의와 같은 셈이다. 조절값 a 는 PowerPoint 의 adj · adj1 · adj2 (100000 분율): 기울기 · 화살촉은 짧은 변 s 에 대한 비율,
+	// 화살표 몸통은 높이(위 · 아래 화살표는 너비)에 대한 비율. 요소의 data-adj 에 두고 없으면 PowerPoint 기본값(ADJ)이다. 크기를 바꾸면 다시 깎는다 (reshape)
+	const A = (v, max) => Math.min(Math.max(0, v), max) / 100000;
 	const GEOM = {
-		triangle: (w, h) => [[w / 2, 0], [w, h], [0, h]],
+		triangle: (w, h, s, [a]) => [[w * A(a, 100000), 0], [w, h], [0, h]],
 		rtTriangle: (w, h) => [[0, h], [0, 0], [w, h]],
 		diamond: (w, h) => [[w / 2, 0], [w, h / 2], [w / 2, h], [0, h / 2]],
-		parallelogram: (w, h, s) => [[0, h], [s / 4, 0], [w, 0], [w - s / 4, h]],
-		trapezoid: (w, h, s) => [[0, h], [s / 4, 0], [w - s / 4, 0], [w, h]],
-		hexagon: (w, h, s) => [[0, h / 2], [s / 4, 0], [w - s / 4, 0], [w, h / 2], [w - s / 4, h], [s / 4, h]],
-		chevron: (w, h, s) => [[0, 0], [w - s / 2, 0], [w, h / 2], [w - s / 2, h], [0, h], [s / 2, h / 2]],
-		homePlate: (w, h, s) => [[0, 0], [w - s / 2, 0], [w, h / 2], [w - s / 2, h], [0, h]],
-		rightArrow: (w, h, s) => [[0, h / 4], [w - s / 2, h / 4], [w - s / 2, 0], [w, h / 2], [w - s / 2, h], [w - s / 2, (h * 3) / 4], [0, (h * 3) / 4]],
-		leftArrow: (w, h, s) => [[0, h / 2], [s / 2, 0], [s / 2, h / 4], [w, h / 4], [w, (h * 3) / 4], [s / 2, (h * 3) / 4], [s / 2, h]],
-		upArrow: (w, h, s) => [[0, s / 2], [w / 2, 0], [w, s / 2], [(w * 3) / 4, s / 2], [(w * 3) / 4, h], [w / 4, h], [w / 4, s / 2]],
-		downArrow: (w, h, s) => [[w / 4, 0], [(w * 3) / 4, 0], [(w * 3) / 4, h - s / 2], [w, h - s / 2], [w / 2, h], [0, h - s / 2], [w / 4, h - s / 2]],
+		parallelogram: (w, h, s, [a]) => { const x = Math.min(s * A(a, Infinity), w); return [[0, h], [x, 0], [w, 0], [w - x, h]]; },
+		trapezoid: (w, h, s, [a]) => { const x = Math.min(s * A(a, Infinity), w / 2); return [[0, h], [x, 0], [w - x, 0], [w, h]]; },
+		hexagon: (w, h, s, [a]) => { const x = Math.min(s * A(a, Infinity), w / 2); return [[0, h / 2], [x, 0], [w - x, 0], [w, h / 2], [w - x, h], [x, h]]; },
+		chevron: (w, h, s, [a]) => { const x = Math.min(s * A(a, Infinity), w); return [[0, 0], [w - x, 0], [w, h / 2], [w - x, h], [0, h], [x, h / 2]]; },
+		homePlate: (w, h, s, [a]) => { const x = Math.min(s * A(a, Infinity), w); return [[0, 0], [w - x, 0], [w, h / 2], [w - x, h], [0, h]]; },
+		rightArrow: (w, h, s, [a1, a2]) => { const t = (h * A(a1, 100000)) / 2, x = w - Math.min(s * A(a2, Infinity), w); return [[0, h / 2 - t], [x, h / 2 - t], [x, 0], [w, h / 2], [x, h], [x, h / 2 + t], [0, h / 2 + t]]; },
+		leftArrow: (w, h, s, [a1, a2]) => { const t = (h * A(a1, 100000)) / 2, x = Math.min(s * A(a2, Infinity), w); return [[0, h / 2], [x, 0], [x, h / 2 - t], [w, h / 2 - t], [w, h / 2 + t], [x, h / 2 + t], [x, h]]; },
+		upArrow: (w, h, s, [a1, a2]) => { const t = (w * A(a1, 100000)) / 2, y = Math.min(s * A(a2, Infinity), h); return [[0, y], [w / 2, 0], [w, y], [w / 2 + t, y], [w / 2 + t, h], [w / 2 - t, h], [w / 2 - t, y]]; },
+		downArrow: (w, h, s, [a1, a2]) => { const t = (w * A(a1, 100000)) / 2, y = h - Math.min(s * A(a2, Infinity), h); return [[w / 2 - t, 0], [w / 2 + t, 0], [w / 2 + t, y], [w, y], [w / 2, h], [0, y], [w / 2 - t, y]]; },
 	};
-	const clipOf = (kind, w, h) => `polygon(${GEOM[kind](w, h, Math.min(w, h)).map(([x, y]) => `${Math.round(x * 10) / 10}px ${Math.round(y * 10) / 10}px`).join(", ")})`;
+	// 조절값 기본 (PowerPoint presetShapeDefinitions 의 avLst). 이름은 내보낼 때 쓴다: 하나면 adj, 둘이면 adj1 · adj2
+	const ADJ = { triangle: [50000], parallelogram: [25000], trapezoid: [25000], hexagon: [25000], chevron: [50000], homePlate: [50000], rightArrow: [50000, 50000], leftArrow: [50000, 50000], upArrow: [50000, 50000], downArrow: [50000, 50000] };
+	/** 요소의 조절값: data-adj 의 수(빈칸으로 나눔), 빠진 것은 기본값 */
+	const adjOf = (el, k = el?.getAttribute?.("data-shape")) => {
+		const d = ADJ[k] || [], v = (el?.getAttribute?.("data-adj") || "").trim().split(/\s+/).map((x) => (x ? Number(x) : NaN));
+		return d.map((x, i) => (Number.isFinite(v[i]) ? v[i] : x));
+	};
+	/** 모양 도형의 꼭짓점 (px). a 가 없으면 기본 조절값 */
+	const geomPts = (kind, w, h, a = ADJ[kind] || []) => GEOM[kind](w, h, Math.min(w, h), a);
+	const clipOf = (kind, w, h, a) => `polygon(${geomPts(kind, w, h, a).map(([x, y]) => `${Math.round(x * 10) / 10}px ${Math.round(y * 10) / 10}px`).join(", ")})`;
 	/** 모양 도형의 크기가 바뀌었으면 다시 깎을 style (아니면 빈 것) */
 	const reshape = (el) => {
 		const k = el.getAttribute?.("data-shape");
 		if (k === "custom") return { "clip-path": customClip(el.getAttribute("data-path"), el.offsetWidth, el.offsetHeight) };
-		return GEOM[k] ? { "clip-path": clipOf(k, el.offsetWidth, el.offsetHeight) } : {};
+		return GEOM[k] ? { "clip-path": clipOf(k, el.offsetWidth, el.offsetHeight, adjOf(el, k)) } : {};
 	};
 	// 화살표 — 가로 선 하나에 촉(<i>)을 달고 돌려서 방향을 낸다. 선 · 촉 색은 color 하나(currentColor)라 윤곽선 색을 바꾸면 함께 바뀐다
 	// 비스듬한 선도 같은 꼴로 촉 없이 그린다 (data-arrow="none") — 테두리 선은 가로 · 세로로만 그을 수 있다
@@ -2179,12 +2202,12 @@
 		const td = at?.closest?.("td, th") || (lastCell?.isConnected && at?.contains(lastCell) ? lastCell : null);
 		const table = td?.closest("table") || at?.closest?.("table");
 		// 표 전체에 하는 것(스타일 · 옵션 · 「표 선택」)은 칸을 몰라도 된다
-		const whole = how && typeof how === "object" && !how.border && (how.style || how.opts || how.select === "table");
+		const whole = how && typeof how === "object" && (how.style || how.opts || how.select === "table");
 		if (!table || !root.contains(table) || (!td && how !== "del" && !whole)) return;
 		if (edit) edit.el.blur();
 		if (how === "del") { post({ t: "remove", path: pathOf(table) }); table.remove(); return select(null); }
 		// 표 디자인 · 레이아웃 탭 (2026.12.01) — { 이름: 값 } 꼴. 칸 서식은 「선택」 범위(셀 · 행 · 열 · 표)의 칸에 입힌다
-		if (how && typeof how === "object" && !how.border) return tableSet(table, td, how);
+		if (how && typeof how === "object") return tableSet(table, td, how);
 		const tr = td.parentElement, rows = [...table.rows], ri = rows.indexOf(tr), ci = td.cellIndex;
 		const blank = (c) => { const x = c.cloneNode(false); x.removeAttribute("data-deck-sel"); x.removeAttribute("colspan"); x.removeAttribute("rowspan"); return x; };
 		if (how === "rowAbove" || how === "rowBelow") {
@@ -2222,11 +2245,6 @@
 				const after = [...row.cells].find((c) => g.pos.get(c)?.c > at.c);
 				for (let k = 0; k < cs; k++) { const x = blank(td); if (after) after.before(x); else row.appendChild(x); }
 			}
-		} else if (how && typeof how === "object" && how.border) {
-			// 표 테두리 — 칸마다 네 변을 같게 (PowerPoint 표도 칸 테두리로 나간다). none 이면 걷는다
-			const v = how.border, s0 = css(td);
-			const w = v.width ?? (parseFloat(s0.borderBottomWidth) || 1), c = v.color ?? (s0.borderBottomStyle !== "none" ? s0.borderBottomColor : "var(--line, #c8c8c8)");
-			for (const c2 of table.querySelectorAll("td, th")) { if (v.none) c2.style.setProperty("border", "none"); else c2.style.setProperty("border", `${w}px solid ${c}`); }
 		}
 		select(table);
 		keep(table);
@@ -2754,6 +2772,8 @@
 		select(kids[0], kids.slice(1));
 		keep(kids[0]);
 	};
+	/** 서식 창 밀대가 끄는 동안 보내는 명령 (cmd live): 화면만 바꾼다 */
+	const LIVE = new Set(["adj", "opacity"]);
 	/** 여러 개를 고른 채 한 요소씩 해도 되는 명령 — 서식 · 순서 · 크기 · 돌리기 */
 	const EACH = new Set(["toggle", "font", "spacing", "case", "size", "color", "align", "lineHeight", "valign", "fill", "line", "radius", "shadow", "opacity", "clear", "highlight", "dim", "rotate", "rotateTo", "flip", "shapeTo", "arrange", "fx", "qstyle", "tshadow", "tstroke", "tdir", "cols", "inset"]);
 	/** 고치기를 마친 뒤에도 고른 글자가 있으면 그 범위로 다시 들어간다.
@@ -2788,10 +2808,6 @@
 		document.execCommand("insertText", false, s);
 		announce();
 	};
-	const selectAllText = () => {
-		const el = edit ? edit.el : sel && (textAt(sel, null) || (editable(sel) ? sel : null));
-		if (el) startEdit(el, null, true);
-	};
 	/** 서식 띠가 보낸 명령 */
 	const command = (cmd, v, m) => {
 		if (cmd === "sizeStep") return void sizeStep(v > 0 ? 1 : -1);
@@ -2806,7 +2822,6 @@
 		}
 		if (cmd === "cutText" || cmd === "copyText") { if (revive()) clipText(cmd === "cutText"); return; }
 		if (cmd === "pasteText") return pasteIntoText(v);
-		if (cmd === "selectText") return selectAllText();
 		if (cmd === "place") return setPlace(v ? { kind: v } : null);
 		if (cmd === "image") return void putImage(v);
 		if (cmd === "icon") return putIcon(v);
@@ -2840,6 +2855,8 @@
 		if (cmd === "points") return pointsToggle();
 		if (cmd === "ptOp") return ptOp(v);
 		if (cmd === "fit") return fitCmd(v);
+		// 값 칸이 잡아 둔 대상(m.path)이 있으면 그 도형에. 칸에 치다가 다른 도형을 누르면 친 값은 칸을 연 때의 도형에 들어간다 (EACH 와 같다)
+		if (cmd === "adj") return adjCmd(v, m?.path ? atPath(m.path) || root : null);
 		if (PIC_CMDS.has(cmd)) {
 			// 그림 여럿을 골랐으면 그림마다 같은 서식을 한 걸음으로 — 자르기 · 그림 바꾸기는 하나에만 (2026.12.02 · 전에는 첫째에만 들어갔다)
 			const imgs = !edit && more.length && !["crop", "picFile"].includes(cmd) ? picks().map(shapeOf).filter((b) => b?.tagName === "IMG") : [];
@@ -3453,6 +3470,13 @@
 			e.preventDefault();
 			return;
 		}
+		// 조절점: 크기 손잡이보다 먼저 (화살표 몸통 조절점은 왼쪽 변 위에 겹칠 수 있다)
+		const ah = e.target.closest?.("#deck-ui .adj");
+		if (ah) {
+			if (e.button === 0) adjDown(e, ah);
+			e.preventDefault();
+			return;
+		}
 		// 크기 손잡이
 		// 점 편집의 꼭짓점 — 크기 손잡이(.h)보다 먼저 본다
 		const ph = e.target.closest?.("#deck-ui .pt");
@@ -3505,6 +3529,13 @@
 				e.preventDefault();
 				return;
 			}
+		}
+		// 고른 상자의 테두리 바깥 띠(화면 5px)를 누름: 그 자리가 뒤에 깔린 판 · 쪽이어도 고른 상자를 옮긴다 (PowerPoint 의 테두리 잡기). 안쪽 띠는 아래 길이 맡는다.
+		// 2026.12.04 : 고른 상자의 글 위가 I자(글자 고르기)가 되어, 글이 상자를 가득 채우면 옮길 데가 안쪽 띠 몇 px 뿐이었다
+		if (!edit && sel && !more.length && e.button === 0 && !e.shiftKey && !e.ctrlKey && !e.altKey && canMove(sel) && !sel.contains(e.target) && !e.target.closest?.("#deck-ui") && onRim(sel, e.clientX, e.clientY)) {
+			drag = { el: sel, x: e.clientX, y: e.clientY, ...posOf(sel), moved: false };
+			e.preventDefault();
+			return;
 		}
 		// 글을 고치는 중 그 글 밖을 누름 — 먼저 고치기를 마친다(쓴 글은 원본에 쓴다). 그 뒤는 고치지 않을 때의 길을 그대로 탄다:
 		// 다른 글상자의 글이면 끌면 옮기기 · 떼면 누른 자리 커서, Shift · Ctrl 이면 고른 것에 더하기, 빈 곳이면 풀기 · 범위 고르기.
@@ -3573,7 +3604,11 @@
 		if (tt) {
 			picked = Date.now();
 			const box = m && canMove(m) ? m : canMove(tt) ? tt : null;
-			if (!box) return startEdit(tt, { x: e.clientX, y: e.clientY });
+			// 고르지 않은 상자이거나 옮길 수 없는 글이면 누르자마자 고친다. 이미 고른 상자의 글이면 I자 커서대로 그 자리에 커서를 두고, 끌면 글자를 고른다.
+			// 고른 상자는 테두리 띠(textHit 가 뺀다)와 글 밖 자리로 옮긴다 (PowerPoint 와 같다)
+			// 2026.12.04 : 고른 상자의 글 위도 이동 커서였다 (사용자: 「텍스트 박스 선택 상태에서 텍스트에 커서가 가있다면 텍스트 커서로 바뀌어야 해」)
+			// 돌린 상자는 테두리 띠(onRim)를 보지 않아 잡을 데가 없다. 그래서 예전처럼 끌면 옮기고 떼면 고친다 (2026.12.04)
+			if (!box || (box === sel && !more.length && !(rotOf(box) % 360))) return startEdit(tt, { x: e.clientX, y: e.clientY });
 			select(box);
 			drag = { el: box, x: e.clientX, y: e.clientY, ...posOf(box), moved: false, editAt: tt };
 			e.preventDefault();
@@ -3607,12 +3642,16 @@
 	// 2026.12.01 : 범위 선택 · 옮기기 · 넣기 · 잉크가 쪽 밖으로 나가면 move 가 끊기고, 밖에서 뗀 up 을 못 받아 손을 뗀 뒤에도 끌기가 남았다
 	// 붙잡기만으로는 모자란 웹뷰가 있다 (iframe 밖으로 나가면 move 가 앱 창으로 간다) — 앱에 끌기 중임을 알려(grab) 앱 창이 받은 move · up 을 넘겨받는다(ptr · Workspace.tsx relay)
 	let grabbed = false;
+	// 옮기기 · 크기 · 회전 · 범위 고르기가 실제로 움직이기 시작했다. 앱이 그동안 미니 도구 모음을 걷는다 (Canva · Google 프레젠테이션과 같다).
+	// grab 은 누르다 손이 조금 떨려도 가므로 쓰지 않는다: 그러면 누를 때마다 도구 모음이 번쩍인다 (2026.12.04)
+	let moving = false;
+	const setMoving = (on) => { if (moving !== on) { moving = on; post({ t: "moving", on }); } };
 	const hold = (e, cap) => {
 		if (cap) try { if (e.pointerId != null && !document.documentElement.hasPointerCapture(e.pointerId)) document.documentElement.setPointerCapture(e.pointerId); } catch {}
 		if (!grabbed) { grabbed = true; post({ t: "grab", on: true }); }
 	};
 	// function 으로 둔다 — 위의 틀 캐시(frames)가 초기화 중에도 부르므로, const 면 아직 생기기 전이라 깨진다
-	function busy() { return !!(drag || band || size || turn || ptDrag || stroke || (place && place.x0 != null)); }
+	function busy() { return !!(drag || band || size || turn || ptDrag || adjDrag || stroke || (place && place.x0 != null)); }
 	/** 마우스를 올린 덩이 — 손잡이 층(#deck-ui)에 테를 그린다. 쪽 요소에 표시를 달면 원본에 되쓰는 HTML 에 섞일 수 있다 */
 	// far — 앱(선택 창 · 경로 막대 · 우클릭 메뉴)에서 가리킨 것: 눈이 쪽에 있지 않으니 더 굵게 (2026.12.03)
 	const hoverOn = (el, far = false) => {
@@ -3636,13 +3675,14 @@
 		const ev = moveQueued;
 		moveQueued = null;
 		if (ev) paintMove(ev);
+		if (!moving && (drag?.moved || size || turn?.moved || band?.moved || adjDrag?.moved || ptDrag?.moved)) setMoving(true);
 	}
 	function move(e) {
 		e = inView(e);
 		// 단추를 뗀 채 움직인다 — 붙잡기가 풀려(창 밖 · 다른 창으로 전환) up 을 못 받았다. 거기서 끌기를 마친다
 		if (!e.buttons && e.pointerType === "mouse" && busy()) { flushMove(); return up(e); }
 		// 크기 · 회전 손잡이 · 꼭짓점은 누를 때 손잡이가 이미 붙잡았다 — 앱 창 넘겨받기만 건다
-		if (e.buttons && busy()) hold(e, !(size || turn || ptDrag));
+		if (e.buttons && busy()) hold(e, !(size || turn || ptDrag || adjDrag));
 		if (stroke) return paintMove(e);
 		moveQueued = e;
 		if (!moveFrame) moveFrame = requestAnimationFrame(flushMove);
@@ -3652,6 +3692,7 @@
 		if (pathDraw) { pathDraw.at = slideXY(e); drawPathDraft(); return; }
 		if (inkMove(e)) return;
 		if (ptDrag) return ptMove(e);
+		if (adjDrag) return adjMove(e);
 		if (place && place.x0 != null) {
 			const r = placeRect(e), S = root.getBoundingClientRect();
 			Object.assign(ghost.style, { display: "", left: S.left + r.x + "px", top: S.top + r.y + "px", width: Math.max(2, r.w) + "px", height: Math.max(2, r.h) + "px" });
@@ -3726,7 +3767,7 @@
 			// 손을 떼고 움직이는 중 — 끌면 무엇이 될지 커서로 보인다. 손잡이는 자기 커서(↔)를 쓴다.
 			//   고치는 중: 테두리 띠는 이동(✥), 글 위는 I자(글자 고르기)
 			//   고치지 않을 때: 옮길 수 있는 상자는 글 위까지 이동(✥) — 끌면 상자가 옮겨진다. 끌지 않고 떼면 그 자리에 커서가 선다.
-			//   옮길 수 없는 글만 I자 (누르자마자 고치기)
+			//   옮길 수 없는 글 · 이미 고른 상자의 글은 I자 (누르자마자 고치기)
 			// 2026.12.02 : 글 위를 I자로 보여 끌면 글자가 골라질 것처럼 보였는데 상자가 옮겨졌다 — 이동 커서는 테두리 5px 띠에서만 보였다
 			if (mode === "edit" && !e.buttons) {
 				const t = e.target, x = e.clientX, y = e.clientY;
@@ -3735,11 +3776,16 @@
 				else if (edit) {
 					cur = onRim(edit.box, x, y) ? "move" : "";
 					if (!edit.el.contains(t)) hov = e.altKey ? deepAt(t) : unitAt(t);
+				} else if (sel && !more.length && !e.altKey && canMove(sel) && !sel.contains(t) && onRim(sel, x, y)) {
+					// 고른 상자의 테두리 바깥 띠: 누르면 그 상자를 옮긴다 (pointerdown 의 테두리 잡기)
+					cur = "move";
 				} else {
 					// 누르면 골라질 덩이에 옅은 테 — Alt 를 누르고 있으면 가장 안쪽 덩이
 					const m = t && t !== root && root.contains(t) && !isFrame(t) ? unitAt(t) : null, tt = e.altKey ? null : textHit(t, m, x, y);
 					hov = e.altKey ? deepAt(t) : m || (tt && canMove(tt) ? tt : null);
-					if (tt) cur = (m && canMove(m)) || canMove(tt) ? "move" : "text";
+					// 이미 고른 상자 하나의 글 위는 I자 (누르면 그 자리에 커서 · 끌면 글자 고르기). 테두리 띠는 textHit 가 빼므로 이동으로 남는다
+					const box = tt && (m && canMove(m) ? m : canMove(tt) ? tt : null);
+					if (tt) cur = box && !(box === sel && !more.length && !(rotOf(box) % 360)) ? "move" : "text";
 					else if (hov && canMove(hov)) cur = "move";
 				}
 				if (document.documentElement.dataset.deckCur !== cur) document.documentElement.dataset.deckCur = cur;
@@ -3794,8 +3840,10 @@
 		e = inView(e);
 		try {
 		if (grabbed) { grabbed = false; post({ t: "grab", on: false }); }
+		setMoving(false);
 		if (inkUp()) return;
 		if (ptDrag) return ptUp();
+		if (adjDrag) return adjUp();
 		if (place && place.x0 != null) return finishPlace(e);
 		if (size?.group) {
 			const moved = size.group.filter((it) => it.props.size && it.el.isConnected);
@@ -4059,6 +4107,8 @@
 			e.preventDefault();
 			return;
 		}
+		// 조절점을 끄는 중 Esc: 끌기 전으로
+		if (e.key === "Escape" && adjDrag) { adjCancel(); e.preventDefault(); return; }
 		// 크기 · 회전을 끄는 중 Esc — 끌기 전 style 그대로 돌린다 (PowerPoint 와 같다)
 		if (e.key === "Escape" && (size || turn)) {
 			for (const o of size?.group || [size || turn]) { if (o.style0 == null) o.el.removeAttribute("style"); else o.el.setAttribute("style", o.style0); }
@@ -4073,6 +4123,8 @@
 		if (ctrl && !e.shiftKey && k === "m") { if (edit) edit.el.blur(); post({ t: "key", key: "newSlide", bar: true }); e.preventDefault(); return; }
 		// F5 · Shift+F5 는 슬라이드 쇼 (PowerPoint 와 같다) — 웹뷰가 슬라이드 창을 새로 고치지 않게 앱으로 넘긴다
 		if (e.key === "F5") { if (edit) edit.el.blur(); post({ t: "key", key: "F5", shift: e.shiftKey }); e.preventDefault(); return; }
+		// Alt+F9 안내선 · Shift+F9 눈금선 켜고 끄기 (PowerPoint 와 같다). 앱이 한다
+		if (e.key === "F9" && !ctrl && (e.altKey || e.shiftKey)) { post({ t: "key", key: "F9", alt: e.altKey, shift: e.shiftKey }); e.preventDefault(); return; }
 		// Tab · Shift+Tab — 다음 · 앞 개체를 고른다 (PowerPoint 와 같다). 글을 고치는 중이면 글의 Tab 이다
 		if (e.key === "Tab" && mode === "edit" && !edit && !ctrl && !e.altKey) { flushNudge(); cycleSel(e.shiftKey ? -1 : 1); e.preventDefault(); return; }
 		// Ctrl+F 찾기 · Ctrl+H 바꾸기 · Ctrl+K 링크는 앱의 칸이 연다. 글을 고치는 중이면 고른 글자를 기억해 둔다(lastRange) — 칸으로 포커스가 가면 고치기가 끝난다
@@ -4363,11 +4415,11 @@
 	//              2026.12.01 : 채도(PPTX hsl sat) · 다시 칠하기 세피아(duotone) · 꾸밈 효과 흐리게(blur)를 더했다
 	//   강조색으로 다시 칠하기  filter: url(#recolor-accent1-dark) — 테마 강조색 1~6(--accent · --c1~--c5) × 어둡게 · 밝게. 같은 이름의 SVG 필터를
 	//              런타임이 쪽 밖에 그린다(recolorDefs · 원본에 되쓰지 않는다). PPTX 는 PowerPoint 와 같은 duotone (2026.12.02)
-	//   배경 제거 · 그 밖의 꾸밈 효과  앱이 원본에서 새 PNG 를 만들어 assets/ 에 두고 picFile 로 src 를 바꾼다 (PicTools.tsx · picEffects.ts).
-	//              원본 data-pic-orig · 배경 제거 값 data-pic-bg · 효과 이름 data-pic-fx 를 남겨 그림 원래대로 · 다시 고치기가 원본에서 한다 (2026.12.02)
+	//   배경 제거   앱이 원본에서 새 PNG 를 만들어 assets/ 에 두고 picFile 로 src 를 바꾼다 (PicTools.tsx · picEffects.ts).
+	//              원본 data-pic-orig · 배경 제거 값 data-pic-bg 를 남겨 그림 원래대로 · 다시 고치기가 원본에서 한다 (2026.12.02)
 	//   테두리 · 그림자 · 모서리 · 투명도는 도형과 같은 명령(line · shadow · radius · opacity)을 쓴다
 	let cropping = null;
-	const PIC_CMDS = new Set(["crop", "cropRatio", "cropShape", "picAdjust", "picGray", "picRecolor", "picReset", "picFile"]);
+	const PIC_CMDS = new Set(["crop", "cropRatio", "cropShape", "picAdjust", "picRecolor", "picReset", "picFile"]);
 	// 다시 칠하기 강조색 — PowerPoint 의 강조 1~6 자리에 덱 테마 색. 없으면 Office 기본 색
 	const RECOLOR_VARS = ["--accent", "--c1", "--c2", "--c3", "--c4", "--c5"];
 	const OFFICE_ACCENTS = ["4472C4", "ED7D31", "A5A5A5", "FFC000", "5B9BD5", "70AD47"];
@@ -4501,21 +4553,21 @@
 			return setStyle(el, { "border-radius": r });
 		}
 		if (cmd === "picAdjust") return setStyle(el, { filter: fxText({ ...picFx(el), ...v }) });
-		if (cmd === "picGray") return setStyle(el, { filter: fxText({ ...picFx(el), gray: !!v }) });
 		// 다시 칠하기 — 원래 색 · 회색조 · 세피아 · 강조 n 어둡게/밝게 (PowerPoint 「색 › 다시 칠하기」). 하나만 고른다. 채도는 그대로 둔다
 		if (cmd === "picRecolor") {
 			const rc = /^accent[1-6]-(dark|light)$/.test(v) ? v : null;
 			if (rc) recolorDefs();
 			return setStyle(el, { filter: fxText({ ...picFx(el), gray: v === "gray", sepia: v === "sepia", recolor: rc }) });
 		}
-		// 배경 제거 · 꾸밈 효과 — 앱이 만든 그림으로 바꾼다. 값이 null 인 속성은 걷는다 (원본으로 돌아가면 셋 다 null)
+		// 배경 제거: 앱이 만든 그림으로 바꾼다. 값이 null 인 속성은 걷는다 (원본으로 돌아가면 둘 다 null).
+		// data-pic-fx 는 꾸밈 효과를 뺀 뒤(2026.12.04) 옛 덱에 남은 것을 걷기만 한다
 		if (cmd === "picFile") {
-			const attrs = { src: v.src, "data-pic-orig": v.orig ?? null, "data-pic-bg": v.bg ?? null, "data-pic-fx": v.fx ?? null };
+			const attrs = { src: v.src, "data-pic-orig": v.orig ?? null, "data-pic-bg": v.bg ?? null, "data-pic-fx": null };
 			for (const [k, x] of Object.entries(attrs)) if (x == null) el.removeAttribute(k); else el.setAttribute(k, x);
 			return together(() => { post({ t: "attr", path: pathOf(el), attrs }); later = sel || el; });
 		}
 		if (cmd === "picReset") {
-			// 그림 원래대로 — 서식을 모두 걷고 원본 비율로 (너비는 둔다). 배경 제거 · 꾸밈 효과로 바꾼 그림이면 원본 그림으로
+			// 그림 원래대로: 서식을 모두 걷고 원본 비율로 (너비는 둔다). 배경 제거(옛 덱은 꾸밈 효과)로 바꾼 그림이면 원본 그림으로
 			cropping = null;
 			return together(() => {
 				const orig = el.getAttribute("data-pic-orig");
@@ -5587,13 +5639,13 @@
 	const shapeD = (el, w, h) => {
 		const k = el.getAttribute("data-shape");
 		if (k === "custom") return ringsD(parseNodes(el.getAttribute("data-path")), w, h);
-		return GEOM[k] ? "M" + GEOM[k](w, h, Math.min(w, h)).map(([x, y]) => `${f1(x)} ${f1(y)}`).join(" L") + " Z" : null;
+		return GEOM[k] ? "M" + geomPts(k, w, h, adjOf(el, k)).map(([x, y]) => `${f1(x)} ${f1(y)}`).join(" L") + " Z" : null;
 	};
 	/** 도형의 꼭짓점 고리 — 돌리기 전 상자 안 px (local). 타원 · 둥근 모서리 · 곡선은 꺾은선으로 */
 	const localRings = (el) => {
 		const w = el.offsetWidth, h = el.offsetHeight, k = el.getAttribute("data-shape"), s = css(el);
 		if (k === "custom") return parseD(el.getAttribute("data-path")).map((r) => r.map(([x, y]) => [x * w, y * h]));
-		if (GEOM[k]) return [GEOM[k](w, h, Math.min(w, h))];
+		if (GEOM[k]) return [geomPts(k, w, h, adjOf(el, k))];
 		const rad = s.borderTopLeftRadius || "0";
 		const ell = (cx, cy, rx, ry, a0, a1, n) => Array.from({ length: n + 1 }, (_, i) => { const a = a0 + ((a1 - a0) * i) / n; return [cx + rx * Math.cos(a), cy + ry * Math.sin(a)]; });
 		if (rad.includes("%") && parseFloat(rad) >= 50) return [ell(w / 2, h / 2, w / 2, h / 2, 0, Math.PI * 2, 64).slice(0, -1)];
@@ -5676,9 +5728,171 @@
 		together(() => {
 			if (geo) el.setAttribute("data-shape", kind); else el.removeAttribute("data-shape");
 			el.removeAttribute("data-path");
-			post({ t: "attr", path: pathOf(el), attrs: { "data-shape": geo ? kind : null, "data-path": null } });
+			// 조절값은 꼴마다 뜻이 달라 걷는다 (새 꼴의 기본값으로)
+			el.removeAttribute("data-adj");
+			post({ t: "attr", path: pathOf(el), attrs: { "data-shape": geo ? kind : null, "data-path": null, "data-adj": null } });
 			setStyle(el, { "clip-path": geo ? clipOf(kind, el.offsetWidth, el.offsetHeight) : "", "border-radius": kind === "ellipse" ? "50%" : kind === "round" ? "16px" : geo ? "" : "0" });
 		});
+	};
+
+	// ── 조절점 ── (2026.12.04) PowerPoint 의 노란 조절점. 도형 하나를 고르면 그 꼴을 바꾸는 점이 선다
+	//   모양 도형   조절값(data-adj · PowerPoint adj)을 바꾼다. 삼각형 꼭짓점 · 평행 사변형 기울기 · 화살촉 길이 · 화살표 몸통 두께 …
+	//   네모 · 그림  모서리 둥글기(border-radius px). 위 변을 따라 끌면 모서리가 둥글어진다 (PowerPoint 둥근 사각형 · Figma 모서리 반경)
+	// 끄는 동안은 이 창만 바꾸고 놓을 때 원본에 한 번 쓴다. 서식 창의 밀대도 같은 값을 바꾼다 (명령 adj)
+	// 손잡이마다 at: 도형 안 자리(px), val: 끈 자리 → 조절값, max: 조절값의 끝. w · h 는 도형 크기, s 는 짧은 변
+	const ADJ_H = {
+		triangle: [{ at: (w, h, s, a) => [w * A(a[0], 100000), 0], val: (x, y, w) => (x / w) * 100000, max: () => 100000 }],
+		parallelogram: [{ at: (w, h, s, a) => [Math.min(s * A(a[0], Infinity), w), 0], val: (x, y, w, h, s) => (x / s) * 100000, max: (w, h, s) => (100000 * w) / s }],
+		trapezoid: [{ at: (w, h, s, a) => [Math.min(s * A(a[0], Infinity), w / 2), 0], val: (x, y, w, h, s) => (x / s) * 100000, max: (w, h, s) => (50000 * w) / s }],
+		chevron: [{ at: (w, h, s, a) => [w - Math.min(s * A(a[0], Infinity), w), 0], val: (x, y, w, h, s) => ((w - x) / s) * 100000, max: (w, h, s) => (100000 * w) / s }],
+		rightArrow: [
+			{ at: (w, h, s, a) => [0, h / 2 - (h * A(a[0], 100000)) / 2], val: (x, y, w, h) => ((h / 2 - y) * 2 * 100000) / h, max: () => 100000 },
+			{ at: (w, h, s, a) => [w - Math.min(s * A(a[1], Infinity), w), 0], val: (x, y, w, h, s) => ((w - x) / s) * 100000, max: (w, h, s) => (100000 * w) / s },
+		],
+		leftArrow: [
+			{ at: (w, h, s, a) => [w, h / 2 - (h * A(a[0], 100000)) / 2], val: (x, y, w, h) => ((h / 2 - y) * 2 * 100000) / h, max: () => 100000 },
+			{ at: (w, h, s, a) => [Math.min(s * A(a[1], Infinity), w), 0], val: (x, y, w, h, s) => (x / s) * 100000, max: (w, h, s) => (100000 * w) / s },
+		],
+		upArrow: [
+			{ at: (w, h, s, a) => [w / 2 - (w * A(a[0], 100000)) / 2, h], val: (x, y, w) => ((w / 2 - x) * 2 * 100000) / w, max: () => 100000 },
+			{ at: (w, h, s, a) => [0, Math.min(s * A(a[1], Infinity), h)], val: (x, y, w, h, s) => (y / s) * 100000, max: (w, h, s) => (100000 * h) / s },
+		],
+		downArrow: [
+			{ at: (w, h, s, a) => [w / 2 - (w * A(a[0], 100000)) / 2, 0], val: (x, y, w) => ((w / 2 - x) * 2 * 100000) / w, max: () => 100000 },
+			{ at: (w, h, s, a) => [0, h - Math.min(s * A(a[1], Infinity), h)], val: (x, y, w, h, s) => ((h - y) / s) * 100000, max: (w, h, s) => (100000 * h) / s },
+		],
+	};
+	ADJ_H.hexagon = ADJ_H.trapezoid;
+	ADJ_H.homePlate = ADJ_H.chevron;
+	// 모서리 둥글기: 값은 반지름 px, 끝은 짧은 변의 반 (알약 꼴)
+	const RADIUS_H = [{ at: (w, h, s, a) => [a[0], 0], val: (x) => x, max: (w, h, s) => s / 2 }];
+	/** 지금 모서리 반지름(px): % 는 짧은 변에 대어 px 로 */
+	const radOf = (b) => {
+		const v = css(b).borderTopLeftRadius || "0", n = parseFloat(v) || 0, s = Math.min(b.offsetWidth, b.offsetHeight);
+		return Math.min(v.includes("%") ? (n / 100) * s : n, s / 2);
+	};
+	/** 모서리를 둥글릴 수 있는 상자: 바탕 · 네 변 윤곽선 · 그림이 있는 네모. 타원 · 선 · 표 · 차트 · 아이콘 · 묶음은 아니다 */
+	const roundable = (b) => {
+		if (b.hasAttribute("data-shape") || b.hasAttribute("data-arrow") || b.hasAttribute("data-group") || chartBox(b)) return false;
+		if (b.tagName !== "IMG" && b.matches(NOTEXT)) return false;
+		const s = css(b), rad = s.borderTopLeftRadius || "";
+		if (rad.includes("%") && parseFloat(rad) >= 50) return false;
+		if (b.tagName === "IMG") return true;
+		const full = ["Top", "Right", "Bottom", "Left"].every((k) => s["border" + k + "Style"] !== "none" && parseFloat(s["border" + k + "Width"]) > 0);
+		return !!color(s.backgroundColor) || s.backgroundImage !== "none" || full;
+	};
+	/** 그 상자의 조절점: kind(모양 이름 · radius) · 지금 값 · 손잡이들. 없으면 null */
+	const adjSpec = (b) => {
+		if (!b || b === root || !canMove(b)) return null;
+		const k = b.getAttribute("data-shape");
+		if (ADJ_H[k]) return { kind: k, a: adjOf(b, k), hs: ADJ_H[k] };
+		return roundable(b) ? { kind: "radius", a: [radOf(b)], hs: RADIUS_H } : null;
+	};
+	/** 서식 창에 보일 조절값: 값과 끝 (서식 창이 밀대를 그린다) */
+	const adjInfo = (b) => {
+		const sp = adjSpec(b);
+		if (!sp) return null;
+		const w = b.offsetWidth, h = b.offsetHeight, s = Math.min(w, h) || 1;
+		return { kind: sp.kind, a: sp.a.map((v) => Math.round(v)), max: sp.hs.map((hd) => Math.max(0, Math.round(hd.max(w, h, s)))) };
+	};
+	/** 조절점을 달 상자: 하나만 골랐고 끄는 중이 아니고 화면에서 너무 작지 않을 때 */
+	const adjFor = () => {
+		if (mode !== "edit" || edit || more.length || pts || !sel?.isConnected || drag || size || turn || band || place) return null;
+		const b = shapeOf(sel);
+		if (!b || b === root || cropping === b || tfOf(b).rest || b.offsetWidth < scr(24) || b.offsetHeight < scr(24)) return null;
+		return adjSpec(b) ? b : null;
+	};
+	let adjDrag = null;
+	const adjEls = [];
+	const placeAdj = () => {
+		const b = adjDrag ? adjDrag.el : adjFor();
+		const sp = b && (adjDrag ? { ...adjDrag.sp, a: adjDrag.a } : adjSpec(b));
+		const n = sp ? sp.hs.length : 0;
+		while (adjEls.length < n) {
+			const h = document.createElement("div");
+			h.className = "adj";
+			h.dataset.i = String(adjEls.length);
+			ui.appendChild(h);
+			adjEls.push(h);
+		}
+		adjEls.forEach((h, i) => { h.style.display = i < n ? "block" : "none"; });
+		if (!n) return;
+		const F = ptFrame(b), s = Math.min(F.w, F.h);
+		sp.hs.forEach((hd, i) => {
+			let [x, y] = hd.at(F.w, F.h, s, sp.a);
+			// 둥글지 않은 네모: 모서리 크기 손잡이와 겹치지 않게 위 변을 따라 조금 안쪽에 둔다
+			if (sp.kind === "radius") x = Math.max(x, Math.min(scr(14), F.w / 2));
+			// 크기 손잡이(모서리 · 변 가운데) 위에 오면 도형 가운데 쪽으로 비켜 둔다. 조절점이 먼저 잡혀 그 손잡이로 크기를 못 바꾸게 된다
+			// (삼각형 꼭짓점 기본값은 위 가운데 손잡이와 같은 자리다). 보이는 자리만 옮긴다: 끌기는 끈 만큼을 값 자리에 더하므로 튀지 않는다
+			const d = scr(12);
+			if ([0, 0.5, 1].some((u) => [0, 0.5, 1].some((v) => (u !== 0.5 || v !== 0.5) && Math.hypot(x - u * F.w, y - v * F.h) < d))) {
+				const dx = F.w / 2 - x, dy = F.h / 2 - y, L = Math.hypot(dx, dy) || 1, k = Math.min(d * 1.4, L) / L;
+				x += dx * k;
+				y += dy * k;
+			}
+			const [X, Y] = toScreen(F, x / F.w, y / F.h);
+			adjEls[i].style.left = X + "px";
+			adjEls[i].style.top = Y + "px";
+		});
+	};
+	/** 조절값을 이 창에 그린다 (원본에는 안 쓴다) */
+	const adjPaint = (el, kind, a) => {
+		if (kind === "radius") return void el.style.setProperty("border-radius", P(a[0]));
+		el.setAttribute("data-adj", a.map(Math.round).join(" "));
+		el.style.setProperty("clip-path", clipOf(kind, el.offsetWidth, el.offsetHeight, a));
+	};
+	/** 조절값을 원본에 쓴다: 기본값과 같으면 data-adj 를 걷는다. holdPost(서식 창 밀대를 끄는 중)면 이 창만 */
+	const adjSet = (el, kind, a) => {
+		if (holdPost) { adjPaint(el, kind, a); placeHandles(); return; }
+		if (kind === "radius") return setStyle(el, { "border-radius": P(a[0]) });
+		const v = a.map(Math.round), plain = v.every((x, i) => x === ADJ[kind][i]);
+		together(() => {
+			if (plain) el.removeAttribute("data-adj"); else el.setAttribute("data-adj", v.join(" "));
+			post({ t: "attr", path: pathOf(el), attrs: { "data-adj": plain ? null : v.join(" ") } });
+			setStyle(el, { "clip-path": clipOf(kind, el.offsetWidth, el.offsetHeight, v) });
+		});
+	};
+	/** 서식 창 밀대: v { i, v } 는 i 째 조절값을 v 로, v { i, p } 는 그 도형의 끝값에 대한 p % 로.
+	 *  값 칸은 % 를 보낸다. 칸에 치다가 다른 도형을 누르면 칸을 연 도형(at)에 들어가는데, 끝값은 도형 크기마다 달라 % 를 그 도형에서 센다 */
+	const adjCmd = (v, at) => {
+		const b = at ? (at === root ? null : shapeOf(at)) : sel && !more.length ? shapeOf(sel) : null, sp = adjSpec(b);
+		if (!sp || !sp.hs[v?.i]) return;
+		const w = b.offsetWidth, h = b.offsetHeight, s = Math.min(w, h) || 1, a = [...sp.a];
+		const max = sp.hs[v.i].max(w, h, s);
+		a[v.i] = v.p != null ? (Math.min(100, Math.max(0, +v.p || 0)) / 100) * max : Math.min(Math.max(0, +v.v || 0), max);
+		adjSet(b, sp.kind, a);
+	};
+	const adjDown = (e, h) => {
+		const b = adjFor(), sp = adjSpec(b), i = +h.dataset.i;
+		if (!sp || !sp.hs[i]) return;
+		const F = ptFrame(b);
+		adjDrag = { el: b, sp, i, F, p0: sp.hs[i].at(F.w, F.h, Math.min(F.w, F.h), sp.a), cx: e.clientX, cy: e.clientY, a: [...sp.a], style0: b.getAttribute("style"), adj0: b.getAttribute("data-adj"), moved: false };
+		try { document.documentElement.setPointerCapture(e.pointerId); } catch {}
+	};
+	/** 끈 만큼을 도형 안 좌표로 돌려(돌리기 · 뒤집기) 잡은 자리에 더한다. 누른 자리가 손잡이 가운데에서 비껴 있어도 값이 튀지 않는다 */
+	const adjMove = (e) => {
+		const g = adjDrag;
+		if (!g.moved && Math.hypot(e.clientX - g.cx, e.clientY - g.cy) < scr(2)) return;
+		g.moved = true;
+		const [ax, ay] = toLocal(g.F, g.cx, g.cy), [bx, by] = toLocal(g.F, e.clientX, e.clientY);
+		const W = g.F.w, H = g.F.h, s = Math.min(W, H), hd = g.sp.hs[g.i];
+		const x = g.p0[0] + (bx - ax) * W, y = g.p0[1] + (by - ay) * H;
+		g.a[g.i] = Math.min(Math.max(0, hd.val(x, y, W, H, s)), hd.max(W, H, s));
+		adjPaint(g.el, g.sp.kind, g.a);
+		placeHandles();
+	};
+	const adjUp = () => {
+		const g = adjDrag;
+		adjDrag = null;
+		if (!g.moved || !g.el.isConnected) return void placeHandles();
+		adjSet(g.el, g.sp.kind, g.a);
+	};
+	const adjCancel = () => {
+		const g = adjDrag;
+		adjDrag = null;
+		if (g.style0 == null) g.el.removeAttribute("style"); else g.el.setAttribute("style", g.style0);
+		if (g.adj0 == null) g.el.removeAttribute("data-adj"); else g.el.setAttribute("data-adj", g.adj0);
+		placeHandles();
 	};
 
 	// 점 편집 — pts: 고치는 도형 · 고른 점(cur { ri, pi } — 그 점의 손잡이를 보인다)
@@ -5734,7 +5948,8 @@
 			together(() => {
 				el.setAttribute("data-shape", "custom");
 				el.setAttribute("data-path", d);
-				post({ t: "attr", path: pathOf(el), attrs: { "data-shape": "custom", "data-path": d } });
+				el.removeAttribute("data-adj");
+				post({ t: "attr", path: pathOf(el), attrs: { "data-shape": "custom", "data-path": d, "data-adj": null } });
 				// 윤곽선 · 그림자는 남긴다 — 모양을 따라 그린다 (2026.12.02 · 전에는 네모 상자 것이라 걷었다)
 				setStyle(el, { "clip-path": customClip(d, w, h), "border-radius": "" });
 			});
@@ -6440,7 +6655,38 @@
 			try { groups = (m.groups || []).map(claudeBoxes); } catch {}
 			post({ t: "claudeFind", req: m.req, groups });
 		} else if (m.t === "cmd") {
-			if (mode === "edit") command(m.cmd, m.v, m);
+			// live: 서식 창 밀대를 끄는 동안. 화면만 바꾸고 파일은 손을 뗄 때 한 번 쓴다 (되돌리기 한 칸 · 2026.12.04)
+			//   글을 고치는 중이면 고치기 되돌리기에 끌기 앞 모습을 한 번만 찍는다. 눈금마다 찍으면 Ctrl+Z 가 끈 걸음을 하나씩 되밟는다.
+			//   done 은 끌다가 처음 값에 놓았다는 뜻: 처음 값으로 화면만 돌리고 끌기를 마친다
+			if (mode === "edit" && m.live && LIVE.has(m.cmd)) {
+				if (!liveMark) {
+					editMark();
+					liveMark = true;
+					// 끌기 앞 style · data-adj 를 찍어 둔다. 처음 값에 놓으면(done) 이것을 그대로 되돌린다 (2026.12.04).
+					// 전에는 고른 것 알림의 반올림한 값으로 명령을 다시 돌려, 12% 모서리가 px 로 바뀌거나 여럿 고른 투명도가 첫 개체 값으로 칠해졌다
+					liveSnap = [...new Set([sel, edit?.box, ...more].filter(Boolean).flatMap((x) => [x, shapeOf(x)]))]
+						.map((el) => ({ el, style: el.getAttribute("style"), adj: el.getAttribute("data-adj") }));
+				}
+				if (m.done && liveSnap) {
+					for (const o of liveSnap) {
+						if (o.style == null) o.el.removeAttribute("style"); else o.el.setAttribute("style", o.style);
+						if (o.adj == null) o.el.removeAttribute("data-adj"); else o.el.setAttribute("data-adj", o.adj);
+					}
+					liveSnap = null;
+					liveMark = false;
+					placeHandles();
+					return;
+				}
+				holdPost = noMark = true;
+				try { command(m.cmd, m.v, m); } finally { holdPost = noMark = false; }
+				if (m.done) liveMark = false;
+				placeHandles();
+			} else if (mode === "edit" && liveMark && LIVE.has(m.cmd)) {
+				liveMark = false;
+				liveSnap = null;
+				noMark = true;
+				try { command(m.cmd, m.v, m); } finally { noMark = false; }
+			} else if (mode === "edit") command(m.cmd, m.v, m);
 		} else if (m.t === "anim") {
 			// 쪽에 들어왔다(enter 를 받음) — 트리거로 돈 것을 비운다
 			if ("enter" in m) trigPlayed.clear();
@@ -6448,6 +6694,9 @@
 			// 앞으로 들어온 쪽 — 「자동 실행」 미디어를 틀고, 끝난 모습으로 열어 둔 등장 움직임을 처음부터 다시 튼다 (restMotion)
 			if (m.enter) for (const el of root.querySelectorAll('[data-media="auto"]')) playMedia(el);
 			if (m.enter) replayMotion();
+		} else if (m.t === "slideBg") {
+			// 디자인 › 배경 판이 지금 쪽 바탕 색을 표시하려고 묻는다 (2026.12.04)
+			post({ t: "slideBg", req: m.req, hex: color(css(root).backgroundColor)?.hex || null });
 		} else if (m.t === "triggerAt") {
 			post({ t: "triggered", req: m.req, hit: triggerAt(+m.x || 0, +m.y || 0) });
 		} else if (m.t === "animNames") {
@@ -7083,8 +7332,10 @@
 		init.setAttribute("style", "all:initial");
 		base.setAttribute("style", "all:revert");
 		probeBox.append(init, base);
-		initVals = valsOf(getComputedStyle(init));
+		const ics = getComputedStyle(init);
+		initVals = valsOf(ics);
 		baseVals = valsOf(getComputedStyle(base));
+		PROPS = propsOf(ics);
 		init.remove();
 		base.remove();
 	}
@@ -7105,20 +7356,63 @@
 		}
 		return uaCache.get(key);
 	}
-	/** 요소의 서식 글. up 은 복제본에서 부모가 될 요소의 값(뿌리면 null: 복제본은 초기값만 물려받는다). 이 요소의 값도 돌려준다 */
+	/** 서식을 옮길 속성 목록 · 초기값 · 이름 → 차례 (2026.12.04). 탐침(all: initial)의 계산된 서식에서 한 번만 만든다.
+	 *  논리 속성은 적지 않으므로(LOGICAL) 아예 읽지 않는다. 요소마다 속성 500개 가까이를 이름 · 정규식 · 객체로 다루던 것이 굽기 시간의 큰 몫이었다
+	 *  (외부보고 15쪽 요소 315개 · 212ms → 79ms, 나온 서식 글은 같다) */
+	let PROPS = null;
+	function propsOf(cs) {
+		const names = [], init = [], at = new Map();
+		for (let i = 0; i < cs.length; i++) {
+			const k = cs[i];
+			if (LOGICAL.test(k)) continue;
+			at.set(k, names.length);
+			names.push(k);
+			init.push(cs.getPropertyValue(k));
+		}
+		return { names, init, at, len: cs.length, first: cs[0], last: cs[cs.length - 1] };
+	}
+	/** 기본 서식이 정한 속성(uaOf)을 PROPS 차례의 참 · 거짓 목록으로: 속성마다 Set 을 찾지 않게 */
+	const uaFlagCache = new WeakMap();
+	function uaFlags(set) {
+		let f = uaFlagCache.get(set);
+		if (!f) { f = PROPS.names.map((k) => set.has(k)); uaFlagCache.set(set, f); }
+		return f;
+	}
+	/** 요소의 서식 글. up 은 복제본에서 부모가 될 요소의 값(뿌리면 null: 복제본은 초기값만 물려받는다). 이 요소의 값도 돌려준다 (PROPS 차례의 배열) */
 	async function ownStyle(s, cs, up) {
 		const svg = s.namespaceURI === SVGNS;
 		const ua = FULL_TAG.test(s.localName) || (!svg && [...s.attributes].some((a) => HINT_ATTR.test(a.name))) ? null : uaOf(s);
 		const full = !ua;
+		const P = PROPS;
+		// 이 요소의 속성 목록이 탐침과 다르면 예전처럼 하나씩 읽는다
+		if (!P || cs.length !== P.len || cs[0] !== P.first || cs[cs.length - 1] !== P.last) return ownStyleEach(s, cs, up, svg, ua, full);
+		const flags = ua && uaFlags(ua);
+		const upA = Array.isArray(up) ? up : null;
+		const mine = new Array(P.names.length);
+		let t = "";
+		for (let i = 0; i < P.names.length; i++) {
+			const k = P.names[i];
+			let v = cs.getPropertyValue(k);
+			mine[i] = v;
+			// SVG 는 같은 이름의 속성값(fill="…")이 복제본에 남는다. 그 속성은 계산 값으로 늘 덮는다
+			if (!full && v === P.init[i] && (up ? (upA ? upA[i] : up[k]) : P.init[i]) === v && !flags[i] && !(svg && s.hasAttribute(k))) continue;
+			if (v.includes("url(")) v = await inlineUrls(v);
+			t += `${k}:${v};`;
+		}
+		return [t, mine];
+	}
+	/** 예전 길: 계산된 서식을 그 차례대로 하나씩. 값은 이름 → 값 객체로 돌려준다 */
+	async function ownStyleEach(s, cs, up, svg, ua, full) {
 		const mine = {};
+		const upA = Array.isArray(up) ? up : null;
 		let t = "";
 		for (let i = 0; i < cs.length; i++) {
 			const k = cs[i];
 			let v = cs.getPropertyValue(k);
 			mine[k] = v;
 			if (LOGICAL.test(k)) continue;
-			// SVG 는 같은 이름의 속성값(fill="…")이 복제본에 남는다. 그 속성은 계산 값으로 늘 덮는다
-			if (!full && v === initVals[k] && (up ? up[k] : initVals[k]) === v && !ua.has(k) && !(svg && s.hasAttribute(k))) continue;
+			const pv = !up ? initVals[k] : upA ? upA[PROPS?.at.get(k) ?? -1] : up[k];
+			if (!full && v === initVals[k] && pv === v && !ua.has(k) && !(svg && s.hasAttribute(k))) continue;
 			if (v.includes("url(")) v = await inlineUrls(v);
 			t += `${k}:${v};`;
 		}
@@ -7706,7 +8000,8 @@
 			if (!shallow && (fill || bg || (full && bc && bw))) {
 				const geom = isGeom(ch.getAttribute("data-shape")) ? ch.getAttribute("data-shape") : undefined;
 				// 모양 도형의 윤곽선도 넘긴다 — 화면이 모양을 따라 긋는다 (2026.12.02 「모양 도형의 윤곽선 · 그림자」). 사용자 지정 도형의 점은 곡선 손잡이째 (parseNodes)
-				items.push({ type: "box", ...r, geom, path: geom === "custom" ? parseNodes(ch.getAttribute("data-path")) : undefined, bg, fill: fill ? { ...fill, alpha: fill.alpha * op } : null, line: full && bc && bw ? { ...bc, w: bw, dash: s.borderTopStyle } : null, radius: parseFloat(s.borderTopLeftRadius) || 0, round: s.borderTopLeftRadius.includes("%") && parseFloat(s.borderTopLeftRadius) >= 50, shadow: simpleShadow(s), fx: fxItem(ch) });
+				// 조절값: 바꾼 것만 (PowerPoint 도형의 avLst · exportPptx putAdj)
+				items.push({ type: "box", ...r, geom, path: geom === "custom" ? parseNodes(ch.getAttribute("data-path")) : undefined, adj: ADJ[geom] && ch.hasAttribute("data-adj") ? adjOf(ch, geom) : undefined, bg, fill: fill ? { ...fill, alpha: fill.alpha * op } : null, line: full && bc && bw ? { ...bc, w: bw, dash: s.borderTopStyle } : null, radius: parseFloat(s.borderTopLeftRadius) || 0, round: s.borderTopLeftRadius.includes("%") && parseFloat(s.borderTopLeftRadius) >= 50, shadow: simpleShadow(s), fx: fxItem(ch) });
 			}
 			// 한 변만 그은 선 (구분선 · 밑줄 강조)
 			if (!shallow && !full) {

@@ -13,7 +13,7 @@ import JSZip from "jszip";
 import PptxGenJS from "pptxgenjs";
 import { deckUrl } from "./api";
 import { type ChartLook, type ChartSpec, chartPptx, chartXml } from "./chart";
-import { type Anim, animClass, animSort, animsOf, animSteps, type Deck, pathSegs, type Transition, TRANSITION_DIRS, trDir } from "./deck";
+import { type Anim, animClass, animSort, animsOf, animSteps, type Deck, pathSegs, slideSize, type Transition, TRANSITION_DIRS, trDir } from "./deck";
 import { putCustShows, putShowPr } from "./showSetup";
 import { installedNames } from "./fonts";
 import { inkPoints } from "./slideInk";
@@ -172,7 +172,7 @@ const PICTURE_TAGS = new Set(["img", "svg", "canvas", "video", "picture"]);
  */
 export interface Built { data: Uint8Array; missingFonts: string[]; locked: Locked[][]; /** 묶기 · 구역 · 안내선 후처리가 실패해 그 서식 없이 저장했다 */ partial: boolean;
 	/** 웹에서만 도는 것 — 라이브 요소 수 · CSS 움직임 수 · 그 쪽 번호. PPTX 에는 그 순간의 그림 · 멈춘 모습으로 들어갔다 (2026.12.02) */
-	still: { live: number; motion: number; slides: number[] } }
+	still: { live: number; motion: number; slides: number[]; /** 덱 크기와 다른 쪽: 그 쪽 그림을 덱 쪽 가운데에 맞춰 넣었다 (2026.12.04) */ sized?: number[] } }
 
 /**
  * exact=true 면 쪽마다 웹을 2배로 구운 그림 한 장을 깔고, 그 위에 같은 자리의 글상자를 투명하게 얹는다.
@@ -191,7 +191,7 @@ export async function buildPptx(deck: Deck, projectId: string, progress: (i: num
 	// 쪽마다 만든 도형의 묶음 사슬 · 묶음 이름 · 애니메이션 — exact 는 그림 한 장 위 투명 글이라 묶지도 움직이지도 않는다(null)
 	const plan: (Plan | null)[] = [];
 	const locked: Locked[][] = [];
-	const still: Built["still"] = { live: 0, motion: 0, slides: [] };
+	const still: Built["still"] = { live: 0, motion: 0, slides: [], sized: [] };
 	// 쪽마다 PowerPoint 필드로 바꿀 것 (번호 · 자동 날짜) — 다 쓴 뒤 표지 글을 필드로 바꾼다 (putFields)
 	const fields: Fld[][] = [];
 	// 쪽마다 넣은 차트 (addChart 차례) — 다 쓴 차트 XML 에 추세선 · 오차 막대 · 스타일을 넣는다 (chart.ts chartXml)
@@ -207,13 +207,17 @@ export async function buildPptx(deck: Deck, projectId: string, progress: (i: num
 		//              전에는 쪽마다 창을 둘 띄우고(글꼴 기다림 두 번) 그림 · 장식을 모두 구워 버렸다. 점검이 같은 창에서 재기 · 쪽 그림을 하듯 하고,
 		//              extract 가 잠깐 바꾸는 것(돌린 요소의 transform)은 끝나면 되돌려 둔다
 		let res: any, snap: any;
+		// 덱 크기와 다른 쪽 (2026.12.04 쪽마다 다른 크기): PPTX 는 한 파일에 쪽 크기가 하나뿐이다.
+		//   그 쪽은 제 크기로 그린 그림을 덱 쪽 가운데에 맞춰 넣는다(남는 자리는 바탕). 고칠 수 있는 도형으로 옮기면 자리 · 글자 크기를 모두 다시 셈해야 하고,
+		//   덱 크기로 줄이면 카드뉴스 글이 읽히지 않을 만큼 작아진다. 내보내기 창이 미리 알린다 (DeckActions sizedRow)
+		const sz = slideSize(deck, ref), odd = sz.w !== deck.size.w || sz.h !== deck.size.h;
 		for (let attempt = 0; ; attempt++) {
-			const { win, dispose } = await offscreen(projectId, ref.file, deck.size.w, deck.size.h);
+			const { win, dispose } = await offscreen(projectId, ref.file, sz.w, sz.h);
 			try {
 				// 머리글/바닥글을 먼저 그리게 한다 — 뽑기가 그 자리 · 글꼴을 잰다. 화면 밖 창은 앱이 쪽마다 보내 주지 않는다
 				tell(win, { t: "hf", ...(hfOf(deck, i) ?? {}) });
-				res = await ask(win, exact ? { t: "extract", bake: false } : { t: "extract" }, 20000);
-				if (exact && !res.error) snap = await ask(win, { t: "snapshot", scale: 2 }, 60000);
+				res = await ask(win, exact || odd ? { t: "extract", bake: false } : { t: "extract" }, 20000);
+				if ((exact || odd) && !res.error) snap = await ask(win, { t: "snapshot", scale: 2 }, 60000);
 				break;
 			}
 			catch (e) { if (attempt >= 1) throw e; }
@@ -223,7 +227,7 @@ export async function buildPptx(deck: Deck, projectId: string, progress: (i: num
 		const data = res.data;
 		const lv = data.items.filter((it: any) => it.baked === "live").length, mv = (data.motion || []).length;
 		if (lv || mv) { still.live += lv; still.motion += mv; still.slides.push(i + 1); }
-		locked.push(data.items
+		locked.push(odd ? [] : data.items
 			.filter((it: any) => it.type === "image" && it.baked === "whole" && !PICTURE_TAGS.has(it.tag))
 			.map((it: any) => ({ x: Math.round(it.x), y: Math.round(it.y), w: Math.round(it.w), h: Math.round(it.h), tag: it.tag })));
 		const master = ref.layout ? titles.get(ref.layout) : undefined;
@@ -250,6 +254,16 @@ export async function buildPptx(deck: Deck, projectId: string, progress: (i: num
 			}
 			return boxes.length;
 		};
+		if (odd) {
+			if (snap.error) throw new Error(`${i + 1}쪽: ${snap.error}`);
+			plan.push(null);
+			still.sized!.push(i + 1);
+			const k = Math.min(deck.size.w / sz.w, deck.size.h / sz.h), w = sz.w * k, h = sz.h * k;
+			if (data.background) slide.background = { color: data.background.hex };
+			slide.addImage({ data: snap.data.replace(/^data:/, ""), x: IN((deck.size.w - w) / 2), y: IN((deck.size.h - h) / 2), w: IN(w), h: IN(h) });
+			if (ref.notes) slide.addNotes(ref.notes);
+			continue;
+		}
 		if (exact) {
 			if (snap.error) throw new Error(`${i + 1}쪽: ${snap.error}`);
 			plan.push(null);
@@ -277,12 +291,14 @@ export async function buildPptx(deck: Deck, projectId: string, progress: (i: num
 		const medias: Plan["medias"] = [];
 		// 그라데이션 · 그림 채우기 · 화살촉 크기 — pptxgenjs 가 못 쓰는 것을 다 쓴 뒤 도형 순번으로 찾아 넣는다 (putFill · putHeadSize)
 		const fills: Plan["fills"] = [], heads: Plan["heads"] = [], fxs: Plan["fxs"] = [];
+		// 모양 도형의 조절값: pptxgenjs 는 프리셋 도형에 avLst 를 못 단다 (putAdj · 2026.12.04)
+		const adjs: Plan["adjs"] = [];
 		// 입체 효과 · 3차원 회전 — 다 쓴 뒤 도형의 spPr 에 scene3d · sp3d 로 넣는다 (put3d · 2026.12.02)
 		const s3ds: Plan["s3ds"] = [];
 		// 연필 잉크 — 선을 무늬 채우기로 바꿔 결을 낸다 (pencilLine · 2026.12.02)
 		const pencils: Plan["pencils"] = [];
 		// 도형 링크 · 동작 설정 · 대체 텍스트 — rt.js 가 그 요소의 번호(g)와 값을 준다. 다 쓴 뒤 도형의 cNvPr 에 넣는다 (groupSlides)
-		plan.push({ chains, names: data.groups || {}, marks: data.marks || [], anims, pics, fits, eqs, medias, fills, heads, fxs, s3ds, pencils, links: data.links || [], alts: data.alts || [], tbls, cols });
+		plan.push({ chains, names: data.groups || {}, marks: data.marks || [], anims, pics, fits, eqs, medias, fills, heads, fxs, adjs, s3ds, pencils, links: data.links || [], alts: data.alts || [], tbls, cols });
 		for (const it of data.items) {
 			// 아래 일곱 갈래는 도형을 꼭 하나씩 만든다 — 슬라이드 XML 의 도형 순서와 이 사슬 순서가 맞아야 묶을 수 있다
 			if (["box", "line", "image", "text", "table", "chart", "eq", "media", "ink"].includes(it.type)) chains.push(it.g || []);
@@ -312,6 +328,7 @@ export async function buildPptx(deck: Deck, projectId: string, progress: (i: num
 					shadow: it.shadow ? shadowOf(it.shadow) : undefined,
 				} as any);
 				if (it.bg) fills.push({ i: chains.length - 1, bg: it.bg, w: it.w, h: it.h });
+				if (geom && Array.isArray(it.adj) && it.adj.length) adjs.push({ i: chains.length - 1, adj: it.adj });
 				if (it.fx) fxs.push({ i: chains.length - 1, fx: it.fx });
 			} else if (it.type === "line") {
 				// 선은 상자의 왼쪽 위 → 오른쪽 아래로 그어진다. 다른 방향(돌린 선 · 화살표)은 뒤집어 처음 · 끝을 맞춘다 — 화살촉이 끝에 서야 한다
@@ -496,7 +513,7 @@ function trElement(tr: Transition) {
 export function transitionXml(tr: Transition | undefined) {
 	if (!tr) return "";
 	const spd = tr.kind === "cut" || tr.dur <= 0.5 ? "fast" : tr.dur <= 0.9 ? "med" : "slow";
-	const adv = tr.after != null ? ` advTm="${Math.round(tr.after * 1000)}"` : "";
+	const adv = (tr.noClick ? ` advClick="0"` : "") + (tr.after != null ? ` advTm="${Math.round(tr.after * 1000)}"` : "");
 	// 효과 없이 시간만 둔 쪽 (전환 「없음」 · 예행 연습) — PowerPoint 도 효과 요소 없이 이렇게 쓴다
 	if (tr.kind === "none") return adv ? `<p:transition${adv}/>` : "";
 	const plain = `<p:transition spd="${spd}"${adv}>${trElement(tr)}</p:transition>`;
@@ -742,6 +759,20 @@ export function blipXml(rId: string, mode: "tile" | "cover" | "stretch", alpha: 
 	if (mode === "tile") return `<a:blipFill dpi="0" rotWithShape="1">${blip}<a:srcRect/><a:tile tx="0" ty="0" sx="100000" sy="100000" flip="none" algn="tl"/></a:blipFill>`;
 	const sr = rect ? `<a:srcRect l="${rect.l}" t="${rect.t}" r="${rect.r}" b="${rect.b}"/>` : "<a:srcRect/>";
 	return `<a:blipFill dpi="0" rotWithShape="1">${blip}${sr}<a:stretch><a:fillRect/></a:stretch></a:blipFill>`;
+}
+
+/** 모양 도형의 조절값: prstGeom 의 avLst 에 adj(하나) · adj1 · adj2(둘). 값은 PowerPoint 와 같은 100000 분율 (rt.js ADJ) */
+export function adjXml(adj: number[]) {
+	const v = adj.map((x) => Math.round(Number(x) || 0));
+	return v.map((x, k) => `<a:gd name="adj${v.length > 1 ? k + 1 : ""}" fmla="val ${x}"/>`).join("");
+}
+function putAdj(sp: Element, adj: number[]) {
+	const geom = kid(sp, "spPr") && kid(kid(sp, "spPr")!, "prstGeom");
+	if (!geom) return;
+	let av = kid(geom, "avLst");
+	if (!av) { av = sp.ownerDocument.createElementNS(NS_A, "a:avLst"); geom.append(av); }
+	const doc = new DOMParser().parseFromString(`<w xmlns:a="${NS_A}">${adjXml(adj)}</w>`, "application/xml");
+	av.replaceChildren(...[...doc.documentElement.children].map((e) => sp.ownerDocument.importNode(e, true)));
 }
 
 /** 도형의 채우기를 바꾼다 — spPr 안 채우기 자리(모양 뒤 · 윤곽선 앞) */
@@ -1133,7 +1164,7 @@ async function dedupeMedia(zip: JSZip): Promise<boolean> {
 
 /** 쪽 하나를 손볼 거리 — 도형마다의 묶음 사슬(겉 → 안 요소 번호) · 묶음 이름 · 애니메이션을 단 요소 번호와 효과 (문서 차례) */
 /** marks — 선택 창의 숨기기 · 이름을 단 요소 (rt.js extract) · links · alts — 도형 링크 · 동작 설정 · 대체 텍스트를 단 요소 */
-interface Plan { chains: number[][]; names: Record<number, string>; marks: { g: number; hide: boolean; name: string; id?: string }[]; anims: { g: number; anim: Anim; paras: number[] }[]; pics: { i: number; fmt: PicFmt; w: number; h: number }[]; fits: { i: number; mode: string; scale: number }[]; eqs: Eq[]; medias: Med[]; fills: { i: number; bg: BgFill; w: number; h: number }[]; heads: { i: number; size: string }[]; fxs: { i: number; fx: Fx }[]; s3ds: { i: number; cam: string | null; bevel: string | null }[]; pencils: { i: number; hex: string; alpha: number }[]; links: { g: number; click: string | null; hover: string | null }[]; alts: { g: number; alt: string; deco: boolean }[]; tbls: TblFx[]; cols: { i: number; n: number; gap: number }[] }
+interface Plan { chains: number[][]; names: Record<number, string>; marks: { g: number; hide: boolean; name: string; id?: string }[]; anims: { g: number; anim: Anim; paras: number[] }[]; pics: { i: number; fmt: PicFmt; w: number; h: number }[]; fits: { i: number; mode: string; scale: number }[]; eqs: Eq[]; medias: Med[]; fills: { i: number; bg: BgFill; w: number; h: number }[]; heads: { i: number; size: string }[]; fxs: { i: number; fx: Fx }[]; adjs: { i: number; adj: number[] }[]; s3ds: { i: number; cam: string | null; bevel: string | null }[]; pencils: { i: number; hex: string; alpha: number }[]; links: { g: number; click: string | null; hover: string | null }[]; alts: { g: number; alt: string; deco: boolean }[]; tbls: TblFx[]; cols: { i: number; n: number; gap: number }[] }
 /** 표 하나에 pptxgenjs 가 못 쓰는 것 — 칸마다 텍스트 방향(합친 칸이 덮은 자리는 빼고 행 차례) · 표 그림자 (2026.12.01 표 디자인 · 레이아웃) */
 interface TblFx { i: number; vert: (string | null)[]; shadow: { x: number; y: number; blur: number; hex: string; alpha: number } | null }
 /** 미디어 하나 — 도형 이름 · 재생 설정 · 길이(ms) */
@@ -1288,14 +1319,14 @@ function putAlt(doc: Document, c: Element, alt: string, deco: boolean) {
 
 /** ids — 쪽 차례대로의 쪽 id. 링크의 이 문서의 슬라이드(#slide:id)를 slideN.xml 로 바꾼다 */
 async function groupSlides(zip: JSZip, plan: (Plan | null)[], ids: string[] = []): Promise<boolean> {
-	if (!plan.some((p) => p && (p.chains.some((c) => c.length) || p.anims.length || p.pics.length || p.fits.length || p.medias.length || p.links.length || p.alts.length || p.marks.length || p.fills.length || p.heads.length || p.fxs.length || p.s3ds.length || p.pencils.length || p.tbls.length || p.cols.length))) return false;
+	if (!plan.some((p) => p && (p.chains.some((c) => c.length) || p.anims.length || p.pics.length || p.fits.length || p.medias.length || p.links.length || p.alts.length || p.marks.length || p.fills.length || p.heads.length || p.fxs.length || p.adjs.length || p.s3ds.length || p.pencils.length || p.tbls.length || p.cols.length))) return false;
 	let changed = false;
 	for (let i = 0; i < plan.length; i++) {
 		const p = plan[i];
 		if (!p) continue;
 		const tree = groupTree(p.chains);
 		const grouping = tree.some((n) => typeof n === "object");
-		if (!grouping && !p.anims.length && !p.pics.length && !p.fits.length && !p.medias.length && !p.marks.length && !p.fills.length && !p.heads.length && !p.fxs.length && !p.s3ds.length && !p.pencils.length && !p.links.length && !p.alts.length && !p.tbls.length && !p.cols.length) continue;
+		if (!grouping && !p.anims.length && !p.pics.length && !p.fits.length && !p.medias.length && !p.marks.length && !p.fills.length && !p.heads.length && !p.fxs.length && !p.adjs.length && !p.s3ds.length && !p.pencils.length && !p.links.length && !p.alts.length && !p.tbls.length && !p.cols.length) continue;
 		const path = `ppt/slides/slide${i + 1}.xml`;
 		const file = zip.file(path);
 		if (!file) continue;
@@ -1344,6 +1375,7 @@ async function groupSlides(zip: JSZip, plan: (Plan | null)[], ids: string[] = []
 			else if (pc) putFill(shapes[f.i], blipXml(await addFillMedia(zip, i + 1, pc.data), pc.mode, pc.alpha, pc.mode === "cover" ? coverRect(pc.iw, pc.ih, f.w, f.h) : null));
 		}
 		for (const h of p.heads) if (shapes[h.i]) putHeadSize(shapes[h.i], h.size);
+		for (const a of p.adjs) if (shapes[a.i]?.localName === "sp") putAdj(shapes[a.i], a.adj);
 		for (const f of p.fxs) if (shapes[f.i]?.localName === "sp") putEffects(shapes[f.i], fxXml(f.fx));
 		for (const f of p.s3ds) if (shapes[f.i]?.localName === "sp" || shapes[f.i]?.localName === "pic") put3d(shapes[f.i], f.cam, f.bevel);
 		for (const f of p.pencils) if (shapes[f.i]?.localName === "sp") pencilLine(shapes[f.i], f.hex, f.alpha);

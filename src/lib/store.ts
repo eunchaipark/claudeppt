@@ -23,7 +23,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { create } from "zustand";
 import { api, type Commit, type Hold, join, type Landed, type Sian, type Where } from "./api";
-import { type Deck, newId, readDeck, rethemeCss, slideHtml, type Transition, writeDeck } from "./deck";
+import { type Deck, newId, readDeck, rethemeCss, slideHtml, slideSize, type Transition, writeDeck } from "./deck";
 import { type Change, templateChanges, updateKey } from "./tplUpdate";
 import { COMP_ID, compFile, detachAll, detachIn, mainFrom, makeIn, newCompId, resetIn, syncSlide } from "./components";
 import { addSection, moveIds, moveSection, normalize, removeIds, removeSection, renameSection } from "./sections";
@@ -32,7 +32,8 @@ import { applyOp, applyOpText, locate, type Op } from "./edits";
 import { type Morph, morphOps } from "./morph";
 import type { HeaderFooter, NotesHF } from "./headerFooter";
 import { baseName, type DeckLayout, isBuiltIn, layoutHtml, layoutLabel, layoutList, type PhName, PH_PROMPT, relayout, sectionOf, withLayoutId } from "./layouts";
-import { fitPlan, fitSlideHtml, resizeThemeCss } from "./design";
+import { fitPlan, fitSlideHtml, resizeThemeCss, sectionSizeHtml } from "./design";
+import { fitK, fitTemplate } from "./formats";
 import { layerFor, placeholdersOnly, useLayer } from "./layer";
 import { setLayerSource } from "./frames";
 // 내보내기 · 검사(pptxgenjs · jszip)는 쓸 때 불러온다 — 시작 청크를 가볍게
@@ -219,6 +220,8 @@ interface S {
 	resetLayout: (i: number) => Promise<boolean>;
 	/** 「디자인 › 슬라이드 크기」 — deck.json 크기 · theme.css .slide 크기와, 맞춤 · 최대화면 모든 쪽 내용의 배율 · 자리. 한 걸음 */
 	setSlideSize: (size: { w: number; h: number }, mode: "fit" | "max") => Promise<void>;
+	/** 고른 쪽만 다른 크기로 (2026.12.04): 쪽 내용을 맞춤 · 최대화로 옮기고 <section> 에 인라인 크기를, deck.json 쪽에 size 를 적는다. null 이면 덱 크기로 되돌린다. 한 걸음 */
+	resizeSlides: (ids: string[], size: { w: number; h: number } | null, mode: "fit" | "max") => Promise<void>;
 	/** 덱의 theme.css 를 통째로 바꾼다 — 「슬라이드 마스터」. 되돌리기 한 걸음 */
 	setThemeCss: (css: string) => Promise<void>;
 	duplicateSlide: (i: number) => Promise<void>;
@@ -595,8 +598,10 @@ const revealOf = (path: string) => (remote ? undefined : { label: tNow("showInFo
 
 /** 웹에서만 도는 것이 PPTX 에 멈춘 그림으로 들어갔다는 한 줄 (없으면 빈 글). 내보내기 창이 미리 알린 것을 끝난 뒤에도 남긴다 (2026.12.02) */
 function stillText(st: Built["still"]) {
-	if (!st.live && !st.motion) return "";
-	return tNow("pptxStill").replace("{live}", String(st.live)).replace("{motion}", String(st.motion)).replace("{s}", tNow("stillSlides").replace("{s}", st.slides.join(" · ")));
+	// 덱 크기와 다른 쪽을 그림으로 맞춰 넣었다 (2026.12.04)
+	const sized = st.sized?.length ? tNow("sizedRow").replace("{s}", st.sized.join(" · ")) : "";
+	if (!st.live && !st.motion) return sized;
+	return (sized ? sized + " · " : "") + tNow("pptxStill").replace("{live}", String(st.live)).replace("{motion}", String(st.motion)).replace("{s}", tNow("stillSlides").replace("{s}", st.slides.join(" · ")));
 }
 
 /**
@@ -751,10 +756,10 @@ export async function layoutSection(dir: string, deck: Deck, id: string): Promis
 	return isBuiltIn(id) ? layoutHtml(id, phPrompt, tpl) : tpl?.[id] ?? null;
 }
 
-/** 쪽 더하기 · 빼기 · 옮기기 · 복제도 Ctrl+Z 로 되돌린다 — 바꾸기 전후의 deck.json 글을 한 걸음으로 쌓는다.
+/** 쪽 더하기 · 빼기 · 옮기기 · 복제도 Ctrl+Z 로 되돌린다. 바꾸기 전후의 deck.json 글을 한 걸음으로 쌓는다.
  *  뺀 쪽의 HTML 파일은 남으므로 deck.json 만 되쓰면 되살아난다. 되쓴 deck.json 은 감시가 목차로 다시 읽는다.
  *  2026.11.27 : 전에는 쪽을 지우면 되돌릴 길이 비교(C)의 「빠진 쪽」뿐이었고, Ctrl+Z 는 다른 쪽의 예전 손 편집을 되돌렸다.
- *  also — deck.json 과 함께 바뀌는 다른 파일(레이아웃을 바꾼 쪽 HTML · theme.css). 바뀐 것을 모두 한 묶음 걸음으로 쌓는다.
+ *  also: deck.json 과 함께 바뀌는 다른 파일(레이아웃을 바꾼 쪽 HTML · theme.css). 바뀐 것을 모두 한 묶음 걸음으로 쌓는다.
  *  2026.12.02 : 전에는 deck.json 만 쌓아, 레이아웃 변경을 Ctrl+Z 하면 목차의 레이아웃 이름만 돌아가고 쪽은 새 배치로 남았다 */
 function deckStep(get: () => S, change: () => Promise<void>, also: string[] = []) {
 	return serial(async () => {
@@ -1742,9 +1747,11 @@ export const useDeck = create<S>()((set, get) => ({
 		const entry = layoutList(deck).find((l) => l.id === lay);
 		const raw = (await layoutSection(dir, deck, lay)) ?? layoutHtml("titleContent", phPrompt, templateOf(settings, deck.template).layouts);
 		const section = entry?.file && !entry.whole ? placeholdersOnly(raw) : raw;
-		await api.writeText(dir, `slides/${id}.html`, slideHtml(section, settings.lang));
+		// 바로 앞 쪽이 다른 크기면 그 크기로 (2026.12.04): 카드뉴스 쪽들 사이에 끼운 새 쪽이 덱 크기로 튀어나오지 않게. 틀의 개체 틀은 쪽 % 라 어느 크기에나 맞는다
+		const own = deck.slides[at - 1]?.size ?? (at === 0 ? deck.slides[0]?.size : undefined);
+		await api.writeText(dir, `slides/${id}.html`, slideHtml(own ? sectionSizeHtml(section, own) : section, settings.lang));
 		const s = [...deck.slides];
-		s.splice(at, 0, { id, file: `slides/${id}.html`, layout: lay });
+		s.splice(at, 0, { id, file: `slides/${id}.html`, layout: lay, ...(own ? { size: { ...own } } : {}) });
 		await get().saveDeck({ ...deck, slides: s });
 		get().setCurrent(at);
 	}),
@@ -1818,17 +1825,47 @@ export const useDeck = create<S>()((set, get) => ({
 		const theme = deck.theme || "theme.css";
 		const css = await api.readText(dir, theme).catch(() => null);
 		if (css != null) files.push({ file: theme, text: resizeThemeCss(css, size, k) });
+		// 쪽마다 크기를 정해 둔 쪽은 그대로 둔다 (2026.12.04). 그 쪽은 인라인 크기라 덱 크기를 바꿔도 모양이 같다
 		for (const sl of deck.slides) {
-			if (!sl.file) continue;
+			if (!sl.file || sl.size) continue;
 			const src = await api.readText(dir, sl.file).catch(() => null);
 			if (src != null) files.push({ file: sl.file, text: fitSlideHtml(src, k, dx, dy) });
 		}
-		const next = { ...deck, size: { w: size.w, h: size.h } };
+		// theme.css 를 k 배 했으니 템플릿 배율도 k 배 (prompt.ts deckTemplate). 새 크기의 짧은 변 비율과 같으면 적지 않는다
+		const tpl = templateOf(useSettings.getState().s, deck.template);
+		const tplK = Math.round((deck.tplK ?? fitK(tpl, deck.size)) * k * 10000) / 10000;
+		const { tplK: _k, ...rest } = deck;
+		const next: Deck = { ...rest, size: { w: size.w, h: size.h }, ...(Math.abs(tplK - fitK(tpl, size)) < 0.01 ? {} : { tplK }) };
 		const { updated: _, ...plain } = next as Deck & { updated?: unknown };
 		files.push({ file: "deck.json", text: JSON.stringify(plain, null, 2) + "\n" });
 		await get().writeFiles(files);
 		set({ deck: next, cssRev: get().cssRev + 1 });
 		for (const w of get().frames) w.postMessage({ __deck: 1, t: "css" }, "*");
+	},
+	// 쪽마다 다른 크기 (2026.12.04 사용자 「각 슬라이드마다 다른 해상도도 지원」). 덱 크기와 같아지면 쪽의 크기 표시를 걷는다
+	resizeSlides: async (ids, size, mode) => {
+		const { dir, deck } = get();
+		if (!deck) return;
+		const to = size ?? deck.size;
+		const own = to.w === deck.size.w && to.h === deck.size.h ? null : { w: to.w, h: to.h };
+		const files: { file: string; text: string }[] = [];
+		const slides = [];
+		for (const sl of deck.slides) {
+			const from = slideSize(deck, sl);
+			if (!ids.includes(sl.id) || !sl.file || (from.w === to.w && from.h === to.h && !sl.size === !own)) { slides.push(sl); continue; }
+			const src = await api.readText(dir, sl.file).catch(() => null);
+			if (src == null) { slides.push(sl); continue; }
+			const { k, dx, dy } = fitPlan(from, to, mode);
+			files.push({ file: sl.file, text: sectionSizeHtml(fitSlideHtml(src, k, dx, dy), own) });
+			const { size: _s, ...rest } = sl;
+			slides.push(own ? { ...rest, size: own } : rest);
+		}
+		if (!files.length) return;
+		const next = { ...deck, slides };
+		const { updated: _, ...plain } = next as Deck & { updated?: unknown };
+		files.push({ file: "deck.json", text: JSON.stringify(plain, null, 2) + "\n" });
+		await get().writeFiles(files);
+		set({ deck: next });
 	},
 	toggleSkip: (i) => void deckStep(get, async () => {
 		const deck = get().deck;
@@ -1845,8 +1882,11 @@ export const useDeck = create<S>()((set, get) => ({
 		return deckStep(get, async () => {
 			const { dir, deck } = get();
 			if (!deck) return;
-			await api.writeText(dir, file, rethemeCss(await api.readText(dir, file), tpl));
-			await get().saveDeck({ ...deck, template: tpl.id });
+			// 덱 크기에 맞춘 글자 크기 · 여백으로 (카드뉴스 덱에 가로 템플릿을 적용해도 글이 작아지지 않게 · formats.ts · 2026.12.04)
+			await api.writeText(dir, file, rethemeCss(await api.readText(dir, file), fitTemplate(tpl, deck.size)));
+			// 템플릿 구획을 덱 크기에 맞춰 다시 지었으니 「슬라이드 크기」로 남긴 배율을 걷는다
+			const { tplK: _k, ...rest } = deck;
+			await get().saveDeck({ ...rest, template: tpl.id });
 			tplToastDone(get, set);
 		}, [file]);
 	},
@@ -2085,8 +2125,8 @@ export const useDeck = create<S>()((set, get) => ({
 		const deck = get().deck;
 		if (!deck) return;
 		const uniq = (a: number[]) => [...new Set(a.map((v) => Math.round(v * 2) / 2))].sort((p, q) => p - q);
-		const guides = { x: uniq(g.x), y: uniq(g.y) };
-		await get().saveDeck({ ...deck, guides: guides.x.length || guides.y.length ? guides : undefined });
+		// 모두 지워도 빈 목록으로 남긴다. guides 가 없으면 가운데 안내선 둘이 다시 보인다 (grid.ts guideList · 2026.12.04)
+		await get().saveDeck({ ...deck, guides: { x: uniq(g.x), y: uniq(g.y) } });
 	}),
 
 	addPin: (p, by = me(), id) => {

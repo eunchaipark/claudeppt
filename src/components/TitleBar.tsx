@@ -18,7 +18,6 @@
 // 2026.12.03 : 처음 화면 왼쪽의 앱 이름(Decko)을 걷고 앱 아이콘의 마스코트를 둔다. 마우스를 따라 보고, 누르면 새 덱 주제 칸으로 간다.
 //              처음에는 가운데에 덱 화면에서도 두었으나, 덱 이름 옆에서 눈에 걸려 왼쪽 위로 옮기고 처음 화면에만 둔다
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { ask, message } from "@tauri-apps/plugin-dialog";
 import { api } from "../lib/api";
 import { isMain, openWindow } from "../lib/windows";
 import { stopHost, useCollab } from "../lib/collab";
@@ -34,24 +33,25 @@ import { History } from "./History";
 import Mascot from "./Mascot";
 import { Tour, useTour } from "./Tour";
 import { unsentOk } from "./Trust";
+import { askIn } from "./AskBox";
 
 /** 덱을 닫기 전에(처음 화면으로 · 창 닫기) — 끝나지 않은 작업 · 보내지 않은 요청 글 · 들어와 있는 팀원이 있으면 묻는다. 닫아도 되면 true.
  *  2026.11.27 : 전에는 묻지 않고 돌던 Claude 요청을 멈추고, 쓰던 요청 글을 버렸다
  *  2026.12.02 : 처음 화면으로 갈 때는 「새 창에서 열기」도 고른다 — 돌던 작업을 두고 다른 덱을 보려고 홈을 누르면 멈추거나 기다리는 길밖에 없었다.
- *               그 길을 고르면 이 덱은 그대로 두고(false) 처음 화면을 새 창에 연다 */
+ *               그 길을 고르면 이 덱은 그대로 두고(false) 처음 화면을 새 창에 연다
+ *  2026.12.04 : Windows 메시지 창 대신 앱 안 상자(AskBox)로 묻는다 (사용자). 홈을 누르면 늘 새 창이 뜨던 것(#291)은 되돌렸다(사용자: 무조건 새 창은 별로) */
 async function leaveOk(to: "home" | "quit"): Promise<boolean> {
 	const why = holdsUpdate();
 	const msg = why === "work" ? tNow("leaveWork") : why === "draft" ? tNow("leaveDraft") : why === "members" ? tNow("leaveMembers") : null;
 	if (!msg) return true;
 	if (to === "home") {
-		const yes = tNow("winNewHome"), no = tNow("leaveHomeAnyway");
-		const r = await message(msg, { title: tNow("leaveHome"), kind: "warning", buttons: { yes, no, cancel: tNow("cancel") } }).catch(() => "Cancel");
-		if (r === "Yes" || r === yes) openWindow();
-		return r === "No" || r === no;
+		const r = await askIn(tNow("leaveHome"), msg, [{ id: "win", label: tNow("winNewHome") }, { id: "home", label: tNow("leaveHomeAnyway"), primary: true }], tNow("cancel"));
+		if (r === "win") openWindow();
+		return r === "home";
 	}
 	// 다른 창이 남는 창 닫기는 앱을 끄지 않는다 — 「창 닫기」로 묻는다
 	const label = (await api.windowOthers().catch(() => 0)) ? tNow("winClose") : tNow("quit");
-	return ask(msg, { title: label, kind: "warning", okLabel: label, cancelLabel: tNow("cancel") }).catch(() => true);
+	return (await askIn(label, msg, [{ id: "ok", label, primary: true }], tNow("cancel"))) === "ok";
 }
 
 export default function TitleBar() {
@@ -132,7 +132,9 @@ export default function TitleBar() {
 							defaultValue={title}
 							readOnly={remote}
 							key={title}
-							size={Math.max(4, title.length + 1)}
+							size={Math.max(4, (title || t("untitled")).length + 1)}
+							// 제목 없이 만든 덱 (2026.12.04): 첫 요청에서 Claude 가 지을 때까지 자리 글로
+							placeholder={t("untitled")}
 							aria-label={t("name")}
 							onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); if (e.key === "Escape") { (e.target as HTMLInputElement).value = title; (e.target as HTMLInputElement).blur(); } }}
 							onBlur={(e) => { const v = e.target.value.trim(), d = useDeck.getState().deck; if (d && v && v !== d.title) saveDeck({ ...d, title: v }); }}

@@ -17,7 +17,7 @@
 //     쪽마다 테마 글꼴(수 MB)을 따로 담으면 열 장이면 파일이 수십 MB 가 되었다
 //   - 라이브 요소는 그 문서를 읽어 srcdoc 으로 넣는다. 앱이 붙인 라이브 런타임(live.js)은 떼고, 쪽 넘김 키만 넘기는 작은 스크립트를 단다
 //   - 라이브 문서의 스크립트 파일 · importmap · 인라인 모듈의 상대 import 도 자리표로 — 앱이 실은 라이브러리(../_lib/three.js)까지 담긴다
-import { type Deck } from "./deck";
+import { type Deck, slideSize } from "./deck";
 import { ask, offscreen, tell } from "./frames";
 import { hfOf } from "./headerFooter";
 
@@ -139,7 +139,7 @@ export const liveSource = (html: string) => html.replace(/<script data-decko-liv
 const LIVE_KEYS = `addEventListener("keydown",function(e){if(e.defaultPrevented||e.ctrlKey||e.altKey||e.metaKey)return;var t=e.target;if(t&&(t.isContentEditable||/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)))return;if(/^(Arrow(Left|Right|Up|Down)|Page(Up|Down)|Home|End|Escape| |f|F)$/.test(e.key)){parent.postMessage({deckoKey:e.key,shift:e.shiftKey},"*");e.preventDefault()}});addEventListener("message",function(e){if(e.data&&e.data.deckoKey&&e.source!==parent)parent.postMessage(e.data,"*")});`;
 /** 쪽 문서 — 키를 넘기고, 라이브 요소 밖을 누르면 다음 쪽. 앞으로 넘어 들어오면(deckoEnter) 한 번 도는 CSS 움직임(등장)을 처음부터 다시 튼다.
  *  2026.12.02 : 보기 화면은 다음 쪽을 미리 읽어 두어, 넘어갔을 때 등장 움직임이 이미 끝나 있었다 */
-const SLIDE_KEYS = LIVE_KEYS + `addEventListener("click",function(e){if(e.target.closest&&e.target.closest("a,iframe,video,audio,button,input,select,textarea"))return;parent.postMessage({deckoKey:e.shiftKey?"ArrowLeft":"ArrowRight"},"*")});addEventListener("message",function(e){if(!e.data||!e.data.deckoEnter||e.source!==parent||!document.getAnimations)return;document.getAnimations().forEach(function(a){try{if(a.effect&&a.effect.getComputedTiming().endTime!==Infinity){a.cancel();a.play()}}catch(x){}})});`;
+const SLIDE_KEYS = LIVE_KEYS + `addEventListener("click",function(e){if(e.target.closest&&e.target.closest("a,iframe,video,audio,button,input,select,textarea"))return;parent.postMessage({deckoKey:e.shiftKey?"ArrowLeft":"ArrowRight",click:1},"*")});addEventListener("message",function(e){if(!e.data||!e.data.deckoEnter||e.source!==parent||!document.getAnimations)return;document.getAnimations().forEach(function(a){try{if(a.effect&&a.effect.getComputedTiming().endTime!==Infinity){a.cancel();a.play()}}catch(x){}})});`;
 
 const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
 /** <script> 안에 둘 JSON — </script 로 끝나지 않게 */
@@ -153,7 +153,8 @@ export function withSlideKeys(html: string) {
 }
 
 /** 보기 화면에 넘기는 쪽 하나 — notes 는 발표자 노트(N 키), tr 은 쪽으로 들어올 때의 전환 */
-export interface ViewSlide { title: string; html: string; notes?: string; tr?: { kind: string; dur: number; dir?: string; after?: number } }
+/** w · h: 덱 크기와 다른 쪽의 크기 (2026.12.04 쪽마다 다른 크기). 없으면 덱 크기 */
+export interface ViewSlide { title: string; html: string; notes?: string; tr?: { kind: string; dur: number; dir?: string; after?: number; noClick?: true }; w?: number; h?: number }
 
 export function viewerHtml(title: string, size: { w: number; h: number }, slides: ViewSlide[], res: string[], lang = "ko") {
 	const ko = lang === "ko";
@@ -228,8 +229,8 @@ var S=JSON.parse(document.getElementById("decko-slides").textContent);
 var W=${size.w},H=${size.h},cur=-1,slots={},stage=document.getElementById("stage"),body=document.body,timer=0;
 var calm=matchMedia("(prefers-reduced-motion: reduce)").matches;
 function fill(h){return h.replace(/__DECKOR(\\d+)__/g,function(_,i){return R[+i]||""})}
-function fit(f){var s=Math.min(innerWidth/W,innerHeight/H);f.style.width=W+"px";f.style.height=H+"px";f.style.transform="translate("+(innerWidth-W*s)/2+"px,"+(innerHeight-H*s)/2+"px) scale("+s+")"}
-function slot(i){if(slots[i])return slots[i];var d=document.createElement("div");d.className="slot";var f=document.createElement("iframe");f.setAttribute("sandbox","allow-scripts");f.setAttribute("allow","autoplay; fullscreen");f.title=S[i].title||String(i+1);f.srcdoc=fill(S[i].html);fit(f);d.appendChild(f);stage.appendChild(d);return slots[i]=d}
+function fit(f,i){var w=S[i].w||W,h=S[i].h||H,s=Math.min(innerWidth/w,innerHeight/h);f.style.width=w+"px";f.style.height=h+"px";f.style.transform="translate("+(innerWidth-w*s)/2+"px,"+(innerHeight-h*s)/2+"px) scale("+s+")"}
+function slot(i){if(slots[i])return slots[i];var d=document.createElement("div");d.className="slot";var f=document.createElement("iframe");f.setAttribute("sandbox","allow-scripts");f.setAttribute("allow","autoplay; fullscreen");f.title=S[i].title||String(i+1);f.srcdoc=fill(S[i].html);fit(f,i);d.appendChild(f);stage.appendChild(d);return slots[i]=d}
 // 쪽으로 들어올 때의 전환 — 앱 쇼와 같은 이름 · 방향(dir: l 오른쪽에서 · r 왼쪽에서 · u 아래에서 · d 위에서). 그리지 않는 것(나누기 · 바퀴 · 블라인드 · 형태 변환)은 밝기 변화로
 function enter(n,o,tr){
 if(!tr||calm||!n.animate||tr.kind==="cut"||tr.kind==="none"||!(tr.dur>0))return;
@@ -267,7 +268,7 @@ if(location.hash!=="#"+(i+1))history.replaceState(null,"","#"+(i+1))}
 // R · 막대 단추로 손으로 바꾸면 그 뒤로는 화면 크기가 바뀌어도 그대로 둔다
 var read=document.getElementById("read"),pages=[],rcur=0,manual=null,narrow=matchMedia("(max-width: 760px), (orientation: portrait) and (max-width: 1100px)");
 function isRead(){return body.classList.contains("read")}
-function rfit(pg){var fr=pg.firstChild,f=fr.firstChild,s=fr.clientWidth/W;fr.style.height=Math.round(H*s)+"px";if(f){f.style.width=W+"px";f.style.height=H+"px";f.style.transform="scale("+s+")"}}
+function rfit(pg){var fr=pg.firstChild,f=fr.firstChild,i=+pg.getAttribute("data-i"),w=S[i].w||W,h=S[i].h||H,s=fr.clientWidth/w;fr.style.height=Math.round(h*s)+"px";if(f){f.style.width=w+"px";f.style.height=h+"px";f.style.transform="scale("+s+")"}}
 function load(pg,on){var fr=pg.firstChild,i=+pg.getAttribute("data-i");
 if(on&&!fr.firstChild){var f=document.createElement("iframe");f.setAttribute("sandbox","allow-scripts");f.setAttribute("allow","autoplay; fullscreen");f.title=S[i].title||String(i+1);f.srcdoc=fill(S[i].html);fr.appendChild(f);rfit(pg)}
 else if(!on&&fr.firstChild)fr.removeChild(fr.firstChild)}
@@ -315,8 +316,8 @@ var side=document.getElementById("side");
 S.forEach(function(s,i){var b=document.createElement("button");var n=document.createElement("i");n.textContent=String(i+1);var t=document.createElement("span");t.textContent=s.title||"${ko ? "제목 없음" : "Untitled"}";b.appendChild(n);b.appendChild(t);b.onclick=function(){if(isRead())goRead(i);else go(i,true);toggle("side","list")};side.appendChild(b)});
 addEventListener("keydown",function(e){if(e.ctrlKey||e.altKey||e.metaKey)return;if(body.classList.contains("side")&&e.target.closest&&e.target.closest("#side")&&/^(Enter| )$/.test(e.key))return;key(e.key,e.shiftKey);if(/^(Arrow|Page| |Home|End|Backspace)/.test(e.key))e.preventDefault()});
 // 쪽 창이 넘긴 키 · 누름 — 읽기 보기에서는 쪽을 누르면 다음으로 넘어가지 않고(누름이 오른쪽 화살표로 온다) 굴려 읽는다
-addEventListener("message",function(e){var m=e.data;if(m&&typeof m.deckoKey==="string"&&!(isRead()&&!/^(f|F|r|R|Escape)$/.test(m.deckoKey)))key(m.deckoKey,!!m.shift)});
-addEventListener("resize",function(){for(var k in slots)fit(slots[k].firstChild);if(isRead())pages.forEach(rfit)});
+addEventListener("message",function(e){var m=e.data;if(m&&m.click&&S[cur]&&S[cur].tr&&S[cur].tr.noClick)return;if(m&&typeof m.deckoKey==="string"&&!(isRead()&&!/^(f|F|r|R|Escape)$/.test(m.deckoKey)))key(m.deckoKey,!!m.shift)});
+addEventListener("resize",function(){for(var k in slots)fit(slots[k].firstChild,+k);if(isRead())pages.forEach(rfit)});
 var wheelAt=0;addEventListener("wheel",function(e){if(isRead()||e.target.closest&&e.target.closest("#side,#notes"))return;var n=Date.now();if(n-wheelAt<400)return;wheelAt=n;go(cur+(e.deltaY>0?1:-1))},{passive:true});
 var hide;addEventListener("mousemove",function(){body.classList.add("ui");clearTimeout(hide);hide=setTimeout(function(){body.classList.remove("ui")},1800)});
 document.getElementById("prev").onclick=function(){if(isRead())goRead(rcur-1);else go(cur-1)};
@@ -352,7 +353,7 @@ export async function buildHtml(deck: Deck, projectId: string, progress: (i: num
 		const { ref, i } = list[k];
 		let res: any;
 		for (let attempt = 0; ; attempt++) {
-			const { win, dispose } = await offscreen(projectId, ref.file, deck.size.w, deck.size.h);
+			const { win, dispose } = await offscreen(projectId, ref.file, slideSize(deck, ref).w, slideSize(deck, ref).h);
 			try {
 				tell(win, { t: "hf", ...(hfOf(deck, i) ?? {}) });
 				res = await ask(win, { t: "html" }, 30000);
@@ -362,9 +363,10 @@ export async function buildHtml(deck: Deck, projectId: string, progress: (i: num
 		}
 		if (res.error) throw new Error(`${i + 1}쪽: ${res.error}`);
 		const html = await pack.doc(res.data.html, res.data.base);
-		// 전환은 그리는 것만, 자동 넘김(after)은 「없음」 전환에도 붙는다
-		const tr = ref.transition && (ref.transition.kind !== "none" || ref.transition.after) ? ref.transition : undefined;
-		slides.push({ title: ref.title || "", html: withSlideKeys(html), ...(ref.notes?.trim() ? { notes: ref.notes } : {}), ...(tr ? { tr } : {}) });
+		// 전환은 그리는 것만, 자동 넘김(after) · 클릭 끄기(noClick)는 「없음」 전환에도 붙는다. 쪽을 누르면 click 표가 붙어 와서 noClick 쪽은 넘기지 않는다 (2026.12.04)
+		const tr = ref.transition && (ref.transition.kind !== "none" || ref.transition.after || ref.transition.noClick) ? ref.transition : undefined;
+		const own = ref.size && (ref.size.w !== deck.size.w || ref.size.h !== deck.size.h) ? { w: ref.size.w, h: ref.size.h } : {};
+		slides.push({ title: ref.title || "", html: withSlideKeys(html), ...(ref.notes?.trim() ? { notes: ref.notes } : {}), ...(tr ? { tr } : {}), ...own });
 	}
 	progress(list.length, list.length);
 	const text = viewerHtml(deck.title, deck.size, slides, pack.res, lang);

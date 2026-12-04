@@ -1,6 +1,7 @@
 // 팀 협업 — 호스트 앱과 협업 브라우저가 같은 덱을 함께 본다 (서버: src-tauri/src/collab.rs, 설계: 「설정 › 협업」).
 //
-//   호스트(startHost)   덱 · 대화 · 세션 · 판 · 핀을 서버에 올린다(collab_publish). 바뀐 칸만, 턴은 바뀐 턴만.
+//   호스트(startHost)   덱 · 대화 · 세션 · 판 · 핀을 서버에 올린다(collab_publish). 바뀐 칸만.
+//                       턴은 바뀐 것만, 답이 자라는 중이면 새로 붙은 글자만 (collabGrow.ts).
 //                       브라우저가 보낸 「의도」(요청 보내기 · 직접 편집 · 의견)를 받아 호스트 store 로 처리하고 답한다 — 쓰기는 호스트 한 곳
 //   브라우저(connect)   /_/ws 로 상태를 받아 store 에 얹는다. 쓰는 동작은 의도로 바꿔 보낸다(REMOTE_ACTIONS).
 //                       보는 쪽 · 지금 대화 · 도구 같은 보는 사람 몫은 브라우저마다 따로다
@@ -11,11 +12,11 @@ import { listen } from "@tauri-apps/api/event";
 import { create } from "zustand";
 import { api, b64FromBytes } from "./api";
 import { attachable, relFor, useAttach } from "./attach";
-import { noteHosted } from "./catalog";
 import { appWindow, call, remote, remoteDeck } from "./transport";
 import { isRibbonAttr, okRibbonValue } from "./edits";
 import { tNow } from "./i18n";
 import { type ShareVia, useSettings } from "./settings";
+import { applyGrow, turnPatch, type TurnGrow } from "./collabGrow";
 import { inPool, isMine, me, type Mode, nextSession, persistTalk, type Release, sameDir, type Turn, useDeck } from "./store";
 
 /** 팀원 권한 (invite.rs Role) — 편집 · 담당 쪽만 · 의견만 · 보기만 */
@@ -114,6 +115,8 @@ type Key = (typeof SHARED)[number];
 
 let lastSet: Partial<Record<Key, unknown>> = {};
 let lastTurns = new Set<Turn>();
+/** 지난번에 올린 턴 — 답이 뒤에만 붙었는지 견준다 (collabGrow.ts) */
+let sentTurns = new Map<string, Turn>();
 let lastOrder = "";
 let flushTimer: ReturnType<typeof setTimeout> | undefined;
 let unsub: (() => void) | null = null;
@@ -130,7 +133,7 @@ const here = () => !!sharedDir && useDeck.getState().dir === sharedDir;
 function flush(full = false) {
 	flushTimer = undefined;
 	if (!here()) {
-		if (!away) { away = true; lastSet = {}; lastTurns = new Set(); lastOrder = ""; lastShare = undefined; call("collab_publish", { patch: { away: true } }).catch(() => {}); }
+		if (!away) { away = true; lastSet = {}; lastTurns = new Set(); sentTurns = new Map(); lastOrder = ""; lastShare = undefined; call("collab_publish", { patch: { away: true } }).catch(() => {}); }
 		return;
 	}
 	if (away) { away = false; full = true; }
@@ -142,12 +145,26 @@ function flush(full = false) {
 	if (full || share !== lastShare) { set.shareClaude = share; lastShare = share; }
 	const turns: Turn[] = st.turns;
 	const order = turns.map((t) => t.id).join(",");
-	const put = turns.filter((t) => full || !lastTurns.has(t));
+	const put: Turn[] = [];
+	const grow: TurnGrow[] = [];
+	for (const t of turns) {
+		if (!full && lastTurns.has(t)) continue;
+		// 켤 때 · 자리 비움에서 돌아올 때는 통째. 그 외에는 답이 뒤에 붙은 것만 (collabGrow.ts)
+		if (full) { put.push(t); continue; }
+		const d = turnPatch(sentTurns.get(t.id), t);
+		if (d.put) put.push(d.put);
+		else if (d.grow) grow.push(d.grow);
+	}
 	const patch: any = {};
 	if (full) patch.reset = true;
 	if (Object.keys(set).length) patch.set = set;
-	if (full || order !== lastOrder || put.length) patch.turns = { ...(full || order !== lastOrder ? { order: turns.map((t) => t.id) } : {}), put };
+	const talk: { order?: string[]; put?: Turn[]; grow?: TurnGrow[] } = {};
+	if (full || order !== lastOrder) talk.order = turns.map((t) => t.id);
+	if (put.length) talk.put = put;
+	if (grow.length) talk.grow = grow;
+	if (talk.order || talk.put || talk.grow) patch.turns = talk;
 	lastTurns = new Set(turns);
+	sentTurns = new Map(turns.map((t) => [t.id, t]));
 	lastOrder = order;
 	if (Object.keys(patch).length) call("collab_publish", { patch }).catch(() => {});
 }
@@ -155,7 +172,8 @@ function flush(full = false) {
 let lastShare: boolean | undefined;
 
 /** 글자가 흐르는 동안 매 글자마다 보내지 않게 묶는다 (30ms).
- *  2026.11.30 : Claude 가 도는 동안은 200ms — 도는 턴은 바뀔 때마다 답 전체를 다시 보내, 30ms 면 긴 답 하나에 팀원마다 몇 MB 가 갔다 */
+ *  2026.11.30 : Claude 가 도는 동안은 200ms. 2026.12.04 : 답은 새로 붙은 글자만 보낸다.
+ *  200ms 는 그대로 둔다 — 더 자주 보내면 보는 사람 화면이 조각마다 다시 그려진다 */
 const schedule = () => { flushTimer ??= setTimeout(() => flush(), useDeck.getState().running ? 200 : 30); };
 
 /** 호스트도 한 사람으로 — 이름과 보는 쪽. 바뀌었을 때만 — 덱은 편집 · Claude 의 쓰기마다 바뀌어, 그때마다 보내면 모든 브라우저에 접속 목록이 다시 간다 */
@@ -169,17 +187,6 @@ function hostView(force = false) {
 	call("collab_view", v).catch(() => {});
 }
 
-/** 공유한 덱과 들어온 사람을 처음 화면의 공유 기록에 남긴다 (catalog.ts hosted · 2026.12.03).
- *  나(호스트)와 내 이름으로 들어온 다른 기기는 빼고, 이름이 같은 기기는 한 사람이다. 새 사람이 없으면 설정을 쓰지 않는다 */
-function noteShared(members: Member[], on?: number) {
-	if (!sharedDir) return;
-	const mine = useSettings.getState().s.me.trim();
-	const people = members.map((m) => (m.host ? "" : (m.name || "").trim())).filter((n) => n && n !== mine);
-	const dir = sharedDir;
-	const c = useSettings.getState().s.catalog;
-	if (noteHosted(c, dir, people, { on }) !== c) useSettings.getState().set((s) => ({ ...s, catalog: noteHosted(s.catalog, dir, people, { on }) }));
-}
-
 /** 지금 연 덱을 공유한다. 이미 켜져 있으면(화면을 다시 띄움 · resumeHost) 공유하던 덱 그대로 */
 export async function startHost(): Promise<CollabInfo> {
 	const d = useDeck.getState();
@@ -190,11 +197,9 @@ export async function startHost(): Promise<CollabInfo> {
 	const info = on ?? (await call<CollabInfo>("collab_start", { dir: d.dir, title: d.deck?.title ?? "" }));
 	sharedDir = info.deck.dir;
 	away = false;
-	// 처음 켤 때만 공유한 때를 적는다: 다시 붙을 때(resumeHost)는 같은 공유가 이어지는 것이다
-	noteShared(info.members, on ? undefined : Date.now());
 	useCollab.setState({ info, members: info.members });
 	hostListening ??= Promise.all([
-		listen<Member[]>("collab-members", (e) => { useCollab.setState({ members: e.payload }); noteShared(e.payload); }),
+		listen<Member[]>("collab-members", (e) => useCollab.setState({ members: e.payload })),
 		listen<CollabInfo>("collab-info", (e) => useCollab.setState({ info: e.payload, members: e.payload.members })),
 		listen<{ id: string; from: From; name: string; args: any }>("collab-intent", (e) => handleIntent(e.payload)),
 	]);
@@ -285,6 +290,7 @@ export async function stopHost() {
 	flushTimer = undefined;
 	lastSet = {};
 	lastTurns = new Set();
+	sentTurns = new Map();
 	lastOrder = "";
 	lastView = "";
 	sharedDir = null;
@@ -588,6 +594,11 @@ function apply(patch: any, full: boolean) {
 	if (next.histBy) next.hist = (next.histBy as Record<string, { u: number; r: number }>)[useSettings.getState().s.me.trim()] ?? { u: 0, r: 0 };
 	if (patch.turns) {
 		for (const t of patch.turns.put ?? []) turnMap.set(t.id, t);
+		// 답이 자라는 중이면 새로 붙은 글자만 온다. 그 턴을 아직 못 받았으면 붙이지 않는다 — 다음에 통째로 다시 받는다
+		for (const g of patch.turns.grow ?? []) {
+			const cur = turnMap.get(g.id);
+			if (cur) turnMap.set(g.id, applyGrow(cur, g));
+		}
 		const order: string[] = patch.turns.order ?? st.turns.map((t: Turn) => t.id);
 		const keep = new Set(order);
 		for (const id of [...turnMap.keys()]) if (!keep.has(id)) turnMap.delete(id);
